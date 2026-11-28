@@ -141,7 +141,16 @@ async function chooseSpeaker(personId){
   const r=await fetch('/api/conversations/'+encodeURIComponent(sessionId)+'/identity',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({person_id:personId,revision:speaker.revision})});
   const d=await r.json();if(!r.ok)throw Error(d.detail||'切换失败');applyIdentity(d,true);loadReminders();loadDrafts();loadEvents();
 }
-$('applySpeaker').onclick=async()=>{if(!speaker||identityBusy)return;identityBusy=true;try{await chooseSpeaker($('speakerSelect').value?Number($('speakerSelect').value):null)}catch(e){$('speakerHint').textContent=e.message}finally{identityBusy=false}};
+$('applySpeaker').onclick=async()=>{if(!speaker){$('speakerHint').textContent='身份还在加载，请稍候再试';return}if(identityBusy)return;identityBusy=true;try{await chooseSpeaker($('speakerSelect').value?Number($('speakerSelect').value):null)}catch(e){$('speakerHint').textContent=e.message}finally{identityBusy=false}};
+// 改下拉即自动切换（不用再点'开始聊天'，减少困惑）
+$('speakerSelect').onchange=async e=>{
+  if(!speaker){$('speakerHint').textContent='身份还在加载，请稍候再选';return}
+  if(identityBusy||busy||listening)return;
+  identityBusy=true;
+  try{await chooseSpeaker(e.target.value?Number(e.target.value):null);$('speakerHint').textContent='已切换。可以看到顶部显示"正在和 '+($('speakerSelect').selectedOptions[0]?.textContent||'访客')+' 聊天"'}
+  catch(err){$('speakerHint').textContent=err.message;await loadIdentity()}
+  finally{identityBusy=false}
+};
 $('identifySpeaker').onclick=()=>{showPane('familyPane');$('visionStatus').textContent='请打开摄像头，点击“识别并开始聊天”。照片仅在本机处理。'};
 function confirmation(data){
   document.querySelectorAll('.draft-actions').forEach(node=>node.remove());
