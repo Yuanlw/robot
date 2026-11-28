@@ -142,12 +142,28 @@ class TtsSynthesizeTests(unittest.TestCase):
         self.assertEqual(seen['sse'], 'enable')
         self.assertTrue(seen['url'].endswith('/api/v1/services/aigc/multimodal-generation/generation'))
         self.assertFalse('/compatible-mode' in seen['url'])
-        self.assertEqual(seen['body']['input'], {'text': '你好世界', 'voice': 'Cherry', 'language_type': 'Chinese'})
+        self.assertEqual(seen['body']['input'], {'text': '你好世界', 'voice': 'Cherry', 'language_type': 'auto'})
         self.assertIsNotNone(first_ms)
         with wave.open(io.BytesIO(wav_data)) as f:
             self.assertEqual(f.getframerate(), 24000)
             self.assertEqual(f.getnchannels(), 1)
             self.assertEqual(f.getnframes(), (len(pcm1) + len(pcm2)) // 2)
+
+    def test_multilingual_language_type_auto_and_override(self):
+        seen = {}
+
+        def handler(request):
+            seen['body'] = json.loads(request.content)
+            return httpx.Response(200, content=self._sse([tone_pcm(0.05, 24000)]))
+
+        # 默认 auto：自动识别语种，中英日西都不被丢
+        tts_synthesize('Hello 你好 こんにちは', api_key='k', base_url=BASE, transport=httpx.MockTransport(handler))
+        self.assertEqual(seen['body']['input']['language_type'], 'auto')
+        self.assertEqual(seen['body']['input']['text'], 'Hello 你好 こんにちは')
+        # 显式指定语种可覆盖
+        tts_synthesize('Hello', api_key='k', base_url=BASE, language_type='English',
+                       transport=httpx.MockTransport(handler))
+        self.assertEqual(seen['body']['input']['language_type'], 'English')
 
     def test_retry_on_500_then_success(self):
         calls = {'n': 0}

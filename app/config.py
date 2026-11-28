@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     tts_model_dir: Path | None = None
     tts_bailian_model: str = "qwen3-tts-flash"
     tts_bailian_voice: str = "Cherry"
+    # 多语言：auto 自动识别语种（中/英/日/韩/西/法/德等），不再只按中文合成
+    tts_bailian_language: str = "auto"
     
     # 学习陪伴模式（2026-11-11 新增，默认关闭）
     study_enabled: bool = False

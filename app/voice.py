@@ -25,7 +25,7 @@ KOKORO_VOICE_IDS = {item["id"] for item in KOKORO_VOICE_CHOICES}
 # 百炼云端音色（qwen3-tts-flash）。demo 2026-11-03 实测：厂商首片 314~379ms，
 # 整句 RTF 0.25~0.36，快于实时 3~4 倍。只列实测过的 Cherry，其余音色验证后再加。
 BAILIAN_VOICE_CHOICES = [
-    {"id": "bailian:Cherry", "label": "百炼 · Cherry 云端女声"},
+    {"id": "bailian:Cherry", "label": "百炼 · Cherry 云端女声（多语言）"},
 ]
 BAILIAN_VOICE_IDS = {item["id"] for item in BAILIAN_VOICE_CHOICES}
 ARGMAX_VOICE_CHOICES = [
@@ -205,7 +205,8 @@ class VoiceService:
 
     def _bailian(self, text: str, voice_name: str) -> bytes:
         from . import bailian
-        wav, first_ms = bailian.tts_synthesize(text, voice=voice_name)
+        wav, first_ms = bailian.tts_synthesize(text, voice=voice_name,
+                                                language_type=settings.tts_bailian_language)
         self.last_bailian_first_chunk_ms = first_ms
         return wav
 

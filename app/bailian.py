@@ -202,7 +202,8 @@ def stt_transcribe(pcm: bytes, sample_rate: int = 16000, *,
 
 def tts_synthesize(text: str, *, voice: str | None = None,
                    api_key: str | None = None, base_url: str | None = None,
-                   model: str | None = None, transport: httpx.BaseTransport | None = None) -> tuple[bytes, float | None]:
+                   model: str | None = None, language_type: str | None = None,
+                   transport: httpx.BaseTransport | None = None) -> tuple[bytes, float | None]:
     """整句合成，返回 (WAV bytes, 厂商首片耗时 ms)。
 
     实现折中与 demo 一致：SSE 中间 chunk 是 raw PCM，浏览器 <audio> 放不了，
@@ -219,7 +220,7 @@ def tts_synthesize(text: str, *, voice: str | None = None,
     payload = {
         "model": model or settings.tts_bailian_model,
         "input": {"text": text, "voice": voice or settings.tts_bailian_voice,
-                  "language_type": "Chinese"},
+                  "language_type": language_type or settings.tts_bailian_language},
     }
     url = _host(base_url or settings.llm_base_url) + MM_PATH
     client_kwargs = {"timeout": TIMEOUT_TTS}
