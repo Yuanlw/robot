@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
-from app import agent_store, db, reminders
+from app import agent_store, db, reminders, study
 from app.agent_tools import execute
 from app.harness import HarnessService, explicit_confirmation, agent
 from app.config import settings
@@ -130,3 +130,36 @@ class AgentCancellationTests(unittest.IsolatedAsyncioTestCase):
             events = [e async for e in service.stream('a', '你好')]
         self.assertEqual(events[-1]['type'], 'error')
         self.assertNotIn('done', [e['type'] for e in events])
+
+
+class StudyVoiceToolTests(unittest.TestCase):
+    """回归：语音'开始学习'有 study_start 工具（此前只有结束，只能靠点按钮）。"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = patch.object(db, 'DB_PATH', Path(tmp.name) / 'robot.db')
+        p.start(); self.addCleanup(p.stop)
+        db.init_db(); agent_store.init_agent_db(); study.init_study_db()
+        from app.db import connection
+        with connection() as c:
+            c.execute("INSERT INTO people(name,created_at) VALUES('孩子',?)",
+                      (datetime.now().astimezone().isoformat(),))
+            pid = c.execute("SELECT id FROM people").fetchone()[0]
+        self.context = {'session_id': 's', 'received_at': datetime.now().astimezone().isoformat(),
+                        'confirmations': {}, 'person_id': pid}
+
+    def test_voice_study_start_then_end(self):
+        r = execute('study_start', {}, self.context)
+        self.assertTrue(r['ok'])
+        self.assertIn('学习开始', r['message'])
+        # 重复开始应被拒绝
+        with self.assertRaises(ValueError):
+            execute('study_start', {}, self.context)
+        e = execute('study_end', {}, self.context)
+        self.assertIn('分钟', e['message'])
+
+    def test_study_start_requires_identity(self):
+        ctx = dict(self.context, person_id=None)
+        with self.assertRaises(ValueError):
+            execute('study_start', {}, ctx)

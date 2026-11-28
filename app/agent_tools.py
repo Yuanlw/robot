@@ -34,6 +34,7 @@ TOOLS = [
     schema('list_reminders', '查询当前家庭待提醒事项和本会话待确认草稿，修改或取消已有提醒前先查询。'),
     schema('cancel_reminder', '取消用户明确指定的提醒或草稿。传 reminder_id 或 draft_id，二选一。', {
         'reminder_id': {'type': 'integer'}, 'draft_id': {'type': 'string'}}),
+    schema('study_start', '开始一次学习会话。用户说"开始学习/我要学习/开始计时"时调用，让免按钮的学习开始。'),
     schema('study_extend', '延长当前学习或休息阶段。当用户说"再给我N分钟"时调用。', {
         'minutes': {'type': 'integer', 'description': '延长分钟数，默认5'}}, []),
     schema('study_pause', '暂停学习进入休息。'),
@@ -134,6 +135,10 @@ def execute(name, args, context):
     if not person_id:
         raise ValueError('需要先选择身份')
     
+    if name == 'study_start':
+        sess = study.start_session(person_id)
+        return {'ok': True, 'message': '学习开始了，加油！这一段我会陪着你计时。', 'session': sess}
+
     if name == 'study_extend':
         session = study.get_current_session(person_id)
         if not session:
