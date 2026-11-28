@@ -61,10 +61,11 @@ class RealtimeVoiceService:
             (k / "encoder-epoch-99-avg-1-chunk-16-left-64.onnx").is_file()
 
     def _keywords_file(self) -> Path:
-        # 唤醒词拼音文件随模型目录存放（首次自动生成）
+        # 唤醒词拼音文件（自适应用，每次写回确保调参生效）
         p = model_dir() / "wake_keywords.txt"
-        if not p.is_file():
-            p.write_text(f"{WAKE_PINYIN} @{WAKE_LABEL}\n", encoding="utf-8")
+        p.write_text(
+            f"{WAKE_PINYIN} @{WAKE_LABEL}\n"
+            f"n ǐ h ǎo ā b àn @你好阿伴\n", encoding="utf-8")
         return p
 
     def spotter(self):
@@ -78,16 +79,20 @@ class RealtimeVoiceService:
                     decoder=str(k / "decoder-epoch-99-avg-1-chunk-16-left-64.onnx"),
                     joiner=str(k / "joiner-epoch-99-avg-1-chunk-16-left-64.onnx"),
                     keywords_file=str(self._keywords_file()),
-                    keywords_threshold=0.25, keywords_score=1.5, num_threads=2)
+                    # 自定义唤醒词需单独调参（模型文档明示）：提高 score、略降
+                    # threshold 提升召回，代价是可能略增误唤醒，真机再微调。
+                    keywords_threshold=0.20, keywords_score=2.5, num_threads=2)
             return self._spotter
 
     def create_session(self, wake_label: str = WAKE_LABEL) -> "VoiceSession":
         import sherpa_onnx
         cfg = sherpa_onnx.VadModelConfig()
         cfg.silero_vad.model = str(model_dir() / "silero_vad.onnx")
-        cfg.silero_vad.threshold = 0.5
-        cfg.silero_vad.min_silence_duration = VAD_MIN_SILENCE
-        cfg.silero_vad.min_speech_duration = 0.25
+        # 阈值上调：降低音乐/环境声/远处说话被当成用户语音的概率（缓解手段，
+        # 根治靠声纹或视觉门控）。
+        cfg.silero_vad.threshold = 0.62
+        cfg.silero_vad.min_silence_duration = 0.6
+        cfg.silero_vad.min_speech_duration = 0.45
         cfg.silero_vad.window_size = 512
         cfg.sample_rate = SAMPLE_RATE
         cfg.num_threads = 1
@@ -173,6 +178,9 @@ class VoiceSession:
         while self._spotter.is_ready(self._stream):
             self._spotter.decode_stream(self._stream)
             result = self._spotter.get_result(self._stream)
+            if result:
+                import sys
+                print(f"[kwsdbg] result={result!r} want={self._wake_label!r}", file=sys.stderr, flush=True)
             if result and self._wake_label in result:
                 self._capture = [np.array(self._prebuffer, dtype=np.float32)]
                 self._captured_samples = len(self._prebuffer)

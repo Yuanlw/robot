@@ -33,7 +33,7 @@
 <main id="homePane" class="pane grid"><section class="card chat"><div class="hero"><span class="avatar" id="avatar" data-state="idle" role="img" aria-label="阿伴机器人形象"><svg viewBox="0 0 440 440"><defs><radialGradient id="haloG"><stop offset="0" stop-color="#fff8e9"/><stop offset=".64" stop-color="#e7f4ef"/><stop offset="1" stop-color="#f4f7f1"/></radialGradient><linearGradient id="bodyG" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fffefa"/><stop offset="1" stop-color="#e9efea"/></linearGradient><linearGradient id="faceG" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#174747"/><stop offset="1" stop-color="#0e3435"/></linearGradient></defs><circle cx="220" cy="220" r="202" fill="url(#haloG)"/><ellipse cx="220" cy="373" rx="132" ry="20" fill="#88ada3" opacity=".18"/><path d="M220 79v-20" stroke="#769d93" stroke-width="10" stroke-linecap="round"/><circle cx="220" cy="53" r="13" fill="#f0ae83" stroke="#fff" stroke-width="6"/><rect x="75" y="98" width="290" height="240" rx="103" fill="url(#bodyG)" stroke="#d5e2db" stroke-width="4"/><rect x="91" y="139" width="258" height="155" rx="72" fill="url(#faceG)"/><ellipse id="eyeL" cx="162" cy="207" rx="13" ry="22" fill="#a9f2db"/><ellipse id="eyeR" cx="278" cy="207" rx="13" ry="22" fill="#a9f2db"/><path id="mouth" d="M197 248q23 17 46 0" fill="none" stroke="#a9f2db" stroke-width="7" stroke-linecap="round"/><ellipse cx="114" cy="274" rx="16" ry="8" fill="#f0ae83" opacity=".54"/><ellipse cx="326" cy="274" rx="16" ry="8" fill="#f0ae83" opacity=".54"/><circle id="chinDot" cx="220" cy="317" r="6" fill="#a2c9b7"/></svg></span><div><strong id="heroTitle">我在这里</strong><span class="small" id="heroHint">可以和我聊天，也可以说出要记住的事。</span></div></div><div class="section-head"><h2>和阿伴说话</h2><button id="clearConversation" class="secondary">新对话</button></div><div id="messages" class="messages"><div class="msg bot">你好，我可以和你聊天，也可以帮你设置提醒。</div></div><div class="row"><input id="chatInput" placeholder="试试：一分钟后提醒我喝水" autocomplete="off"><button id="micBtn" class="secondary" title="开始语音输入">🎙️ 开始说</button><button id="voiceRetake" class="secondary" hidden>重录</button><button id="sendBtn">发送</button></div><div class="row"><label class="small"><input id="autoSpeak" type="checkbox" checked style="width:auto">自动朗读</label><button id="stopVoice" class="secondary">停止播放</button><button id="replayVoice" class="secondary">重播回答</button><button id="cancelReply" class="secondary" hidden>取消回答</button><button id="testVoice" class="secondary">试听</button><button id="dndBtn" class="secondary">安静1小时</button></div><div id="requestStatus" class="small" role="status"></div><div id="latency" class="small"></div><div id="playbackStatus" class="small" role="status"></div><div id="speechBanner" class="status" hidden role="status"></div><div id="voiceStatus" class="small">点击“开始说”录音，“停止听”后识别文字出现在输入框，可修改后发送。连续对话会记住本次会话。</div></section><aside class="card"><div class="section-head"><h2>接下来</h2><button class="secondary" data-goto="reminderPane">全部提醒</button></div><div id="nextReminder" class="empty">正在加载提醒…</div><p class="small">可以说“一分钟后提醒我喝水”，也可以问时间、天气。</p><div id="studyCard" hidden style="margin-top:18px;border-top:1px dashed #cfe0d8;padding-top:14px"><div class="section-head"><h2>学习陪伴</h2></div><div id="studyState" class="small">加载中…</div><div class="row"><button id="studyStart">开始学习</button><button id="studyEnd" class="secondary" hidden>结束学习</button><select id="studyReportPeriod" aria-label="报告周期" style="width:auto"><option value="today">今天</option><option value="week" selected>本周</option><option value="month">本月</option></select><button id="studyReport" class="secondary">查看报告</button></div><div class="row" id="voiceRow" hidden><button id="voiceModeBtn" class="secondary">🎙️ 开启纯语音对话</button><span id="voiceModeStatus" class="small">免按钮，说"阿伴阿伴"唤醒我</span></div><div class="row" id="visionRow" hidden><label class="small"><input id="visionToggle" type="checkbox" style="width:auto">坐姿守护（画面只在本机分析，不保存、不上传，可随时关）</label></div><div class="row" id="visionActions" hidden><button id="visionCalibrate" class="secondary">校准坐姿</button><span id="visionDot" class="small" hidden>📷 守护中</span></div><div id="studyVisionStatus" class="small" role="status"></div><video id="visionVideo" hidden playsinline muted></video><div id="studyStatus" class="small" role="status"></div><pre id="studyReportBox" hidden style="white-space:pre-wrap;background:#fff;border-radius:12px;padding:10px;font-size:13px;max-height:320px;overflow:auto"></pre></div></aside></main>
 <main id="reminderPane" class="pane" hidden><section class="card"><div class="section-head"><h2>提醒</h2><span class="small">确认后保存，到点尝试播放</span></div><form id="reminderForm"><label class="field-label" for="reminderText">提醒内容</label><input id="reminderText" placeholder="例如：练琴、吃药、接孩子" maxlength="300" required><label class="field-label" for="reminderScope">提醒归属</label><select id="reminderScope"><option value="personal">当前成员</option><option value="household">家庭共享</option></select><label class="field-label" for="reminderRepeat">重复</label><select id="reminderRepeat"><option value="once">不重复</option><option value="daily">每天</option><option value="weekly">每周</option></select><label class="field-label" for="due">提醒时间</label><input id="due" type="datetime-local" required><div class="row"><button type="submit">创建提醒</button><span id="reminderFormStatus" class="small" role="status"></span></div></form><h2 style="margin-top:26px">待提醒</h2><div id="reminders">加载中…</div></section></main>
 <main id="familyPane" class="pane" hidden><section class="card"><h2>家庭成员</h2><div id="memberList" class="member-list">加载中…</div><p class="small">按需打开摄像头，拍照后识别已录入的家人。照片仅在本机处理；删除成员会移除本机保存的人脸特征。</p><video id="camera" class="camera" autoplay muted playsinline hidden></video><canvas id="snapshot" hidden></canvas><img id="enrollPreview" class="camera" hidden alt="录入照片预览"><div class="row"><button id="startCamera" class="secondary">打开摄像头</button><button id="recognize">识别并开始聊天</button></div><div class="row"><input id="personName" placeholder="姓名（注册时填写）"><button id="capturePreview" class="secondary">拍摄预览</button></div><div class="row" id="enrollActions" hidden><button id="enrollRetake" class="secondary">重拍</button><button id="enroll">确认录入并开始聊天</button></div><div id="visionStatus" class="status">摄像头关闭中；只有点击按钮后才会开启。</div></section></main>
-<main id="settingsPane" class="pane" hidden><div class="grid"><section class="card"><h2>阿伴的声音</h2><p class="small">选择一种家人喜欢的中文音色。更换后立刻生效，只保存在这台电脑上。</p><label class="field-label" for="ttsVoiceSelect">中文音色</label><div class="row"><select id="ttsVoiceSelect" aria-label="选择机器人中文音色" style="flex:1"><option>正在读取音色…</option></select><button id="settingsTestVoice" class="secondary">试听</button></div><div id="voicePreferenceStatus" class="status" role="status">当前默认：女声 001</div><div id="systemStatus" class="status">检查服务中…</div></section><section class="card"><h2>最近状态</h2><div id="events" class="small event-list">加载中…</div></section></div></main>
+<main id="settingsPane" class="pane" hidden><div class="grid"><section class="card"><h2>阿伴的声音</h2><p class="small">选择一种家人喜欢的中文音色。更换后立刻生效，只保存在这台电脑上。</p><label class="field-label" for="ttsVoiceSelect">中文音色</label><div class="row"><select id="ttsVoiceSelect" aria-label="选择机器人中文音色" style="flex:1"><option>正在读取音色…</option></select><button id="settingsTestVoice" class="secondary">试听</button></div><div id="voicePreferenceStatus" class="status" role="status">当前默认：女声 001</div><div class="row"><button id="enrollVoiceprint" class="secondary">录入我的声音（约3秒）</button><button id="deleteVoiceprint" class="secondary" hidden>清除声纹</button></div><div id="voiceprintStatus" class="status" role="status">声纹：未录入（录入后只回应你的声音）</div><div id="systemStatus" class="status">检查服务中…</div></section><section class="card"><h2>最近状态</h2><div id="events" class="small event-list">加载中…</div></section></div></main>
 <dialog id="editReminderDialog"><form id="editReminderForm" method="dialog" class="card"><h2>修改提醒</h2><input type="hidden" id="editReminderId"><label class="field-label" for="editReminderText">提醒内容</label><input id="editReminderText" maxlength="300" required><label class="field-label" for="editReminderDue">提醒时间</label><input id="editReminderDue" type="datetime-local" required><label class="field-label" for="editReminderRepeat">重复</label><select id="editReminderRepeat"><option value="once">不重复</option><option value="daily">每天</option><option value="weekly">每周</option></select><div class="row"><button id="saveReminderEdit" type="button">保存修改</button><button class="secondary" value="cancel">返回</button></div><div id="editReminderStatus" class="small" role="status"></div></form></dialog>
 <script>
 const $=id=>document.getElementById(id); const messages=$('messages');
@@ -388,6 +388,7 @@ let micMode=null;
 const TARGET_RATE=16000, FLUSH_WAIT_MS=150;
 let audioCtx=null, workletNode=null, micStream=null, micSrc=null, micReady=false;
 let recording=false, recFrames=[], recBytes=0, lastLevel=null, zeroFrames=0, levelFrames=0, starting=false;
+let vpRecording=false, vpTimer=null;
 function resetVoiceInput(){voiceFinal='';$('chatInput').value='';$('voiceStatus').textContent='准备好了，点击“开始说”';$('voiceRetake').hidden=true}
 function stopListening(){
   if(recording){recording=false;listening=false;$('micBtn').textContent='🎙️ 开始说';$('micBtn').title='开始语音输入';$('sendBtn').disabled=false;return}
@@ -405,9 +406,9 @@ async function ensureMic(){
   workletNode=new AudioWorkletNode(audioCtx,'pcm-capture',{processorOptions:{targetRate:TARGET_RATE}});
   workletNode.port.onmessage=e=>{
     const d=e.data;
-    if(d&&d.level){lastLevel=d;if(recording)paintLevel();return}
+    if(d&&d.level){lastLevel=d;if(recording||vpRecording)paintLevel();return}
     if(voiceMode&&voiceWs&&voiceWs.readyState===1){try{voiceWs.send(d)}catch(err){}}
-    if(recording){recFrames.push(new Int16Array(d));recBytes+=d.byteLength}
+    if(recording||vpRecording){recFrames.push(new Int16Array(d));recBytes+=d.byteLength}
   };
   micSrc.connect(workletNode);
   // 不直连 destination：扬声器输出==麦克风信号时，浏览器 AEC 会把用户自己的声音消掉。
@@ -519,7 +520,7 @@ async function startVoiceMode(){
 }
 function handleVoiceMsg(d){
   if(d.type==='ready')$('voiceModeStatus').textContent='说"'+(d.wake||'阿伴阿伴')+'"唤醒我';
-  else if(d.type==='wake'){setRobotState('listening','我在听，请说');$('voiceModeStatus').textContent='听到唤醒，请说…'}
+  else if(d.type==='wake'){setRobotState('listening','我在听，请说');$('voiceModeStatus').textContent='听到唤醒，请说…';ding()}
   else if(d.type==='barge_in'){if(voiceAudio){voiceAudio.onended=null;voiceAudio.pause();voiceAudio=null}setRobotState('listening','我在听，请说');$('voiceModeStatus').textContent='已打断，请说…'}
   else if(d.type==='disengaged'){setRobotState('listening');$('voiceModeStatus').textContent='对话已结束，说"阿伴阿伴"重新开始'}
   else if(d.type==='state'){
@@ -531,6 +532,17 @@ function handleVoiceMsg(d){
   else if(d.type==='transcript')addMsg(d.text,'user');
   else if(d.type==='reply'){if(d.text){addMsg(d.text,'bot');lastReply=d.text}if(d.drafts&&d.drafts.length)d.drafts.forEach(dr=>confirmation({...dr,draft_id:dr.id}))}
   else if(d.type==='error')$('voiceModeStatus').textContent=d.message;
+}
+function ding(){
+  // 唤醒提示音：用已有的麦克风 AudioContext 合成短促"叮"，即时无 TTS 延迟
+  try{
+    const ctx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();
+    const o=ctx.createOscillator(),g=ctx.createGain();
+    o.type='sine';o.frequency.value=880;g.gain.value=0.08;
+    o.connect(g);g.connect(ctx.destination);
+    const t=ctx.currentTime;o.start(t);o.stop(t+0.12);
+    g.gain.setValueAtTime(0.08,t);g.gain.exponentialRampToValueAtTime(0.001,t+0.12);
+  }catch(e){}
 }
 function playVoiceAudio(blob){
   if(voiceAudio)voiceAudio.pause();
@@ -548,4 +560,50 @@ function stopVoiceMode(){
   if(robotState!=='idle')setRobotState('idle');
 }
 $('voiceModeBtn').onclick=()=>{voiceMode?stopVoiceMode():startVoiceMode()};
+
+// ===== 声纹识别：录入我的声音，之后只回应本人 =====
+async function enrollVoiceprint(){
+  if(vpRecording){clearTimeout(vpTimer);await finishVpRecord();return}
+  try{
+    if(voiceMode)stopVoiceMode();
+    await ensureMic();if(audioCtx.state==='suspended')await audioCtx.resume();
+    const tr=micStream&&micStream.getAudioTracks()[0];
+    if(tr&&(!tr.enabled||tr.muted||tr.readyState!=='live')){$('voiceprintStatus').textContent='麦克风不可用，请刷新页面重试';return}
+    recFrames=[];recBytes=0;vpRecording=true;
+    $('enrollVoiceprint').textContent='⏹ 停止录入（现在说）';
+    $('voiceprintStatus').textContent='请说一句完整的话（约3秒），正在录音…';
+    vpTimer=setTimeout(()=>finishVpRecord(),4000);
+  }catch(e){$('voiceprintStatus').textContent='麦克风启动失败：'+e.message}
+}
+async function finishVpRecord(){
+  if(!vpRecording)return;
+  vpRecording=false;clearTimeout(vpTimer);
+  $('enrollVoiceprint').textContent='录入我的声音（约3秒）';
+  if(recBytes===0){$('voiceprintStatus').textContent='没采到音频，请重试';return}
+  try{
+    const form=new FormData();form.append('audio',framesToWav(recFrames,TARGET_RATE),'vp.wav');
+    const r=await fetch('/api/voiceprint/enroll?session_id='+encodeURIComponent(sessionId),{method:'POST',body:form});
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok)throw Error(d.detail||'录入失败');
+    $('voiceprintStatus').textContent='声纹已录入 ✓ 之后只回应你的声音（'+(d.samples/16000).toFixed(1)+'秒）';
+    $('deleteVoiceprint').hidden=false;
+  }catch(e){$('voiceprintStatus').textContent=e.message}
+  recFrames=[];recBytes=0;
+}
+async function loadVoiceprint(){
+  try{
+    const r=await fetch('/api/voiceprint/status?session_id='+encodeURIComponent(sessionId));if(!r.ok)return;
+    const d=await r.json();
+    if(!d.available){$('voiceprintStatus').textContent='声纹模型未就绪';$('enrollVoiceprint').hidden=true;return}
+    $('enrollVoiceprint').hidden=false;
+    $('voiceprintStatus').textContent=d.enrolled?('声纹已录入 ✓ 只回应'+(d.person||'你')+'的声音'):'声纹：未录入（录入后只回应你的声音）';
+    $('deleteVoiceprint').hidden=!d.enrolled;
+  }catch(e){}
+}
+$('enrollVoiceprint').onclick=()=>enrollVoiceprint();
+$('deleteVoiceprint').onclick=async()=>{
+  if(!confirm('清除声纹吗？清除后不再按声音过滤。'))return;
+  try{const r=await fetch('/api/voiceprint?session_id='+encodeURIComponent(sessionId),{method:'DELETE'});if(!r.ok)throw Error('清除失败');await loadVoiceprint();}catch(e){$('voiceprintStatus').textContent=e.message}
+};
+loadVoiceprint();
 </script></body></html>

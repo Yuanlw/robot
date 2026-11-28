@@ -29,6 +29,8 @@ from . import study_report
 from . import vision as vision_mod
 from . import speech
 from . import realtime
+from . import speaker
+from .speaker import voiceprint
 from .csrf import CSRFMiddleware
 
 faces = FaceService()
@@ -128,6 +130,7 @@ async def lifespan(_app: FastAPI):
     study.init_study_db()
     vision_mod.init_vision_db()
     faces.init_face_db()
+    speaker.init_voiceprint_db()
     await asyncio.to_thread(voice.warmup)
     speech_channel.start()
     reminder_task = asyncio.create_task(reminder_loop())
@@ -531,6 +534,52 @@ def voice_audio(payload: SpeechIn):
         raise HTTPException(400, str(exc)) from exc
     except Exception as exc:
         raise HTTPException(503, "语音暂时不可用，请检查中文语音配置。") from exc
+
+
+# ===== 声纹识别：只回应已录入成员本人的声音 =====
+
+@app.get("/api/voiceprint/status")
+def voiceprint_status(session_id: str = Query(min_length=1, max_length=100)):
+    scope = identity.current(session_id)["scope_key"]
+    person = identity.current(session_id)["person"]
+    return {"available": voiceprint.available(), "enrolled": voiceprint.enrolled(scope) if voiceprint.available() else False,
+            "person": person["name"] if person else None, "threshold": speaker.VERIFY_THRESHOLD}
+
+
+@app.post("/api/voiceprint/enroll")
+async def voiceprint_enroll(audio: UploadFile = File(...), session_id: str = Query(min_length=1, max_length=100),
+                           identity_revision: int | None = None):
+    if not voiceprint.available():
+        raise HTTPException(503, "声纹模型未就绪，无法录入")
+    check_identity(session_id, identity_revision)
+    data = await audio.read()
+    try:
+        with wave.open(io.BytesIO(data)) as w:
+            if w.getnchannels() != 1 or w.getsampwidth() != 2:
+                raise HTTPException(422, "仅支持 16bit 单声道 WAV")
+            rate = w.getframerate()
+            pcm = w.readframes(w.getnframes())
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(422, "无法解析录音，请上传 WAV 音频。") from exc
+    samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    if rate != speaker.SAMPLE_RATE:
+        import audioop
+        samples = np.frombuffer(audioop.ratecv(pcm, 2, 1, rate, speaker.SAMPLE_RATE, None)[0],
+                                dtype=np.int16).astype(np.float32) / 32768.0
+    scope = identity.current(session_id)["scope_key"]
+    try:
+        return await asyncio.to_thread(voiceprint.enroll, scope, samples)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.delete("/api/voiceprint")
+def voiceprint_delete(session_id: str = Query(min_length=1, max_length=100)):
+    scope = identity.current(session_id)["scope_key"]
+    voiceprint.delete(scope)
+    return {"ok": True}
 
 
 @app.post("/api/command/stream")
@@ -975,6 +1024,15 @@ async def ws_voice(websocket: WebSocket):
     async def process(pcm):
         try:
             await send({"type": "state", "state": "thinking"})
+            # 声纹过滤：只回应已录入成员本人的声音，他人/音乐直接忽略（不调 STT/模型）
+            if voiceprint.available():
+                scope = identity.current(session_id)["scope_key"]
+                if voiceprint.enrolled(scope):
+                    chk = await asyncio.to_thread(voiceprint.verify, scope, pcm)
+                    if chk.get("enrolled") and not chk.get("ok"):
+                        await send({"type": "ignored", "reason": "not_me", "score": chk.get("score")})
+                        await back_to_listening()
+                        return
             pcm16 = (np.clip(pcm, -1, 1) * 32767).astype(np.int16).tobytes()
             text = (await asyncio.to_thread(bailian.stt_transcribe, pcm16, 16000) or "").strip()
             if not text:
