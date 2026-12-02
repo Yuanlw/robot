@@ -337,7 +337,7 @@ def sessions_needing_reminder(focus_minutes: int, break_minutes: int,
                 due = extended_due
 
         if now >= due:
-            spoken = (f"{prefix}学了 {base_minutes} 分钟了，起来活动 {limits['break_minutes']} 分钟吧。"
+            spoken = (f"{prefix}学了 {base_minutes} 分钟，眼睛该休息啦：先看看窗外最远的地方数二十秒，再起来活动 {limits['break_minutes']} 分钟吧。"
                       if phase == 'study' else f"{prefix}休息够了，继续加油吧！")
             result.append({'session': sess, 'type': 'break_time' if phase == 'study' else 'resume_time',
                            'elapsed': elapsed, 'spoken': spoken})

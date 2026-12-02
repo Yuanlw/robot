@@ -68,6 +68,9 @@ class ReminderDecisionTests(StudyCase):
         needs = study.sessions_needing_reminder(40, 5)
         self.assertEqual([(n['session']['id'], n['type']) for n in needs], [(sid, 'break_time')])
         self.assertIn('起来活动', needs[0]['spoken'])
+        # 护眼文案（2026-12-02）：休息提醒必须指向"看远"这个对眼睛最有效的动作
+        self.assertIn('窗外最远', needs[0]['spoken'])
+        self.assertIn('二十秒', needs[0]['spoken'])
 
     def test_extension_pushes_due_time(self):
         started = datetime.now().astimezone() - timedelta(minutes=41)
@@ -132,19 +135,33 @@ class StatsTests(StudyCase):
 
 class ProfileTests(StudyCase):
     def test_cold_start_uses_defaults(self):
+        from app.config import settings
         profile = study_profiler.build_profile(99)
-        self.assertEqual(profile['optimal_focus_minutes'], 40)
+        self.assertEqual(profile['optimal_focus_minutes'], settings.study_focus_minutes)
         self.assertFalse(profile['extend_prone'])
         self.assertEqual(profile['trend'], 'new')
         self.assertEqual(profile['sessions_analyzed'], 0)
 
     def test_optimal_from_history_rounds_to_five(self):
+        from app.config import settings
         now = datetime.now().astimezone()
         for minutes in (50, 45, 40):
             self.make_session(1, now - timedelta(days=1), 'completed', study_seconds=minutes * 60)
-        profile = study_profiler.build_profile(1)
+        # 抬高上限以单独验证"取整到5分钟"行为（护眼上限另测）
+        with patch.object(settings, 'study_focus_minutes', 90):
+            profile = study_profiler.build_profile(1)
         self.assertEqual(profile['optimal_focus_minutes'], 45)
         self.assertEqual(profile['sessions_analyzed'], 3)
+
+    def test_eye_care_cap_overrides_history(self):
+        # 护眼硬上限：历史均值45分钟，但配置20 → 只能20，自适应不得突破护眼节奏
+        from app.config import settings
+        now = datetime.now().astimezone()
+        for minutes in (50, 45, 40):
+            self.make_session(1, now - timedelta(days=1), 'completed', study_seconds=minutes * 60)
+        with patch.object(settings, 'study_focus_minutes', 20):
+            profile = study_profiler.build_profile(1)
+        self.assertEqual(profile['optimal_focus_minutes'], 20)
 
     def test_threshold_resolver_shape(self):
         resolver = study_profiler.thresholds_for_reminder(1)

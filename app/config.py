@@ -40,7 +40,8 @@ class Settings(BaseSettings):
     
     # 学习陪伴模式（2026-11-11 新增，默认关闭）
     study_enabled: bool = False
-    study_focus_minutes: int = 40
+    # 护眼节奏（2026-12-02）：20 分钟看远休息（20-20-20）；此值同时是自适应画像的硬上限
+    study_focus_minutes: int = 20
     study_break_minutes: int = 5
     study_max_reminders_per_hour: int = 6
 

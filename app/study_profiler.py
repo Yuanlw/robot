@@ -44,6 +44,9 @@ def build_profile(person_id: int, days: int = 30) -> dict:
         optimal = max(10, min(90, int(round(avg / 5) * 5)))
     else:
         optimal = default_focus
+    # 护眼硬上限（2026-12-02）：自适应只能比配置更短，不能更长——
+    # 历史会话均值再高，也不能突破 20 分钟看远休息的护眼节奏。
+    optimal = min(optimal, settings.study_focus_minutes)
 
     # 时段偏好：完成会话最多的开始小时
     hour_counter = Counter(datetime.fromisoformat(s['started_at']).hour for s in completed)
