@@ -98,7 +98,7 @@ class AgentToolsTests(unittest.TestCase):
 
     def test_all_chat_routes_use_harness_without_rule_interception(self):
         client = TestClient(app, headers={'X-Robot-Client': 'test'})
-        async def run(sid, text, on_event=lambda event: None):
+        async def run(sid, text, on_event=lambda event: None, expected_revision=None, extra_app_state=None):
             return {'reply': '收到：' + text, 'drafts': [], 'source': 'harness'}
         with patch.object(settings, 'agent_backend', 'harness'), patch.object(agent, 'run', side_effect=run) as mock:
             for route in ['/api/chat', '/api/command', '/api/command/stream']:
@@ -112,7 +112,7 @@ class AgentCancellationTests(unittest.IsolatedAsyncioTestCase):
     async def test_closing_stream_stops_running_request(self):
         service = HarnessService()
         stopped = asyncio.Event()
-        async def run(*args):
+        async def run(*args, **kwargs):
             try:
                 await asyncio.sleep(60)
             finally:

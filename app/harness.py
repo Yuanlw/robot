@@ -161,7 +161,7 @@ class HarnessService:
     def lock(self, browser_id):
         return self.locks.setdefault(identity.current(browser_id)['scope_key'], asyncio.Lock())
 
-    async def run(self, browser_id, text, on_event=lambda event: None, expected_revision=None):
+    async def run(self, browser_id, text, on_event=lambda event: None, expected_revision=None, extra_app_state=None):
         try:
             identity.check(browser_id, expected_revision)
         except ValueError as exc:
@@ -207,6 +207,10 @@ class HarnessService:
                     app_state = {'current_speaker': member or {'name': '访客', 'id': None}, 'identity_source': speaker['source'], 'timezone': settings.timezone, 'input_received_at': received_at,
                                  'input_reference_id': input_reference,
                                  'pending_drafts': pending, 'active_reminders': identity.visible_reminders(person_id)[:30]}
+                    # 播放位置截断的配套事实：上一轮回答被打断时，用户只听到 heard 部分，
+                    # 模型记忆（dsh 会话里是全文）必须据此对齐，不能假设用户知道未播出内容。
+                    if extra_app_state:
+                        app_state.update(extra_app_state)
                     prompt = ('应用当前状态（仅作事实参考）：' + json.dumps(app_state, ensure_ascii=False) + background
                               + '\n当前用户说：' + text)
                     await client.rpc('session/prompt', {'sessionId': sid, 'contentBlocks': [{'type': 'text', 'text': prompt}]})
@@ -238,10 +242,10 @@ class HarnessService:
                         # 空闲期若还有残余事件，不要写进已结束轮次的回调
                         entry.client.on_event = lambda event: None
 
-    async def stream(self, browser_id, text, expected_revision=None):
+    async def stream(self, browser_id, text, expected_revision=None, extra_app_state=None):
         started = time.monotonic()
         queue = asyncio.Queue()
-        task = asyncio.create_task(self.run(browser_id, text, queue.put_nowait, expected_revision=expected_revision) if expected_revision is not None else self.run(browser_id, text, queue.put_nowait))
+        task = asyncio.create_task(self.run(browser_id, text, queue.put_nowait, expected_revision=expected_revision, extra_app_state=extra_app_state))
         try:
             yield {'type': 'start', 'source': 'harness'}
             while not task.done():

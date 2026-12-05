@@ -38,6 +38,25 @@ ARGMAX_VOICE_CHOICES = [
 ARGMAX_VOICE_IDS = {item["id"] for item in ARGMAX_VOICE_CHOICES}
 
 
+# 句子切分：与前端文字聊天预取同一口径（web.html send() 的 /^([\s\S]{5,}?[。！？!?\n])/），
+# 至少 5 个字符才认一个句末标点，避免"好。"这类碎句单独合成。
+SENTENCE_RE = re.compile(r"[\s\S]{5,}?[。！？!?\n]")
+
+
+def split_sentences(text: str) -> list[str]:
+    """把回答切成可逐句合成/播放的句子；无标点的长段整体作为一句。"""
+    parts, rest = [], text
+    while True:
+        m = SENTENCE_RE.match(rest)
+        if not m:
+            break
+        parts.append(m.group(0))
+        rest = rest[m.end():]
+    if rest.strip():
+        parts.append(rest)
+    return [p for p in parts if p.strip()]
+
+
 def spoken_text(text: str) -> str:
     text = re.sub(r"```[\s\S]*?```", "，这里包含代码，请查看屏幕。", text)
     text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)

@@ -512,7 +512,10 @@ $('micBtn').onclick=()=>{
 $('voiceRetake').onclick=()=>{stopListening();resetVoiceInput();if(micMode==='worklet')startRec();else{try{recognition.start()}catch(e){$('voiceStatus').textContent='请稍候再点击开始说'}}};
 
 // ===== 学习模式纯语音对话（阶段 B：常开麦 + 唤醒词 + VAD 断句，免按钮）=====
-let voiceMode=false,voiceWs=null,voiceAudio=null;
+// 句子级流水线播放：服务端逐句发 WAV（reply_audio 先告知总句数），这里排队顺序播；
+// 打断/退出时清空队列，并按实际播放进度上报（playback_done 带 played_chunks/partial_seconds），
+// 服务端据此只把"用户听到的部分"记入对话——没播出的不算说过。
+let voiceMode=false,voiceWs=null,voiceAudio=null,voiceQueue=[],voiceChunksTotal=0,voicePlayed=0,voiceAcceptAudio=false;
 async function startVoiceMode(){
   if(!speaker||!speaker.person){$('voiceModeStatus').textContent='请先选择或识别成员';return}
   try{
@@ -530,7 +533,8 @@ async function startVoiceMode(){
 function handleVoiceMsg(d){
   if(d.type==='ready')$('voiceModeStatus').textContent='说"'+(d.wake||'阿伴阿伴')+'"唤醒我';
   else if(d.type==='wake'){setRobotState('listening','我在听，请说');$('voiceModeStatus').textContent='听到唤醒，请说…';ding()}
-  else if(d.type==='barge_in'){if(voiceAudio){voiceAudio.onended=null;voiceAudio.pause();voiceAudio=null}setRobotState('listening','我在听，请说');$('voiceModeStatus').textContent='已打断，请说…'}
+  else if(d.type==='reply_audio'){voiceQueue=[];voicePlayed=0;voiceChunksTotal=d.chunks||0;voiceAcceptAudio=true}
+  else if(d.type==='barge_in')bargeInVoice();
   else if(d.type==='disengaged'){setRobotState('listening');$('voiceModeStatus').textContent='对话已结束，说"阿伴阿伴"重新开始'}
   else if(d.type==='state'){
     if(d.state==='thinking')setRobotState('thinking');
@@ -553,17 +557,34 @@ function ding(){
     g.gain.setValueAtTime(0.08,t);g.gain.exponentialRampToValueAtTime(0.001,t+0.12);
   }catch(e){}
 }
+function bargeInVoice(){
+  const partial=voiceAudio?voiceAudio.currentTime||0:0;
+  if(voiceAudio){voiceAudio.onended=null;voiceAudio.pause();voiceAudio=null}
+  voiceQueue=[];voiceAcceptAudio=false;
+  sendVoiceProgress(partial);
+  setRobotState('listening','我在听，请说');$('voiceModeStatus').textContent='已打断，请说…';
+}
+function sendVoiceProgress(partial){
+  if(voiceWs&&voiceWs.readyState===1)voiceWs.send(JSON.stringify({type:'playback_done',played_chunks:voicePlayed,partial_seconds:partial||0}));
+  voiceAcceptAudio=false;
+}
 function playVoiceAudio(blob){
-  if(voiceAudio)voiceAudio.pause();
-  const url=URL.createObjectURL(blob);voiceAudio=new Audio(url);
-  const done=()=>{URL.revokeObjectURL(url);if(voiceWs&&voiceWs.readyState===1)voiceWs.send(JSON.stringify({type:'playback_done'}))};
-  voiceAudio.onended=done;
-  voiceAudio.play().catch(()=>{$('voiceModeStatus').textContent='浏览器阻止了播放，请点击页面后重试';done()});
+  if(!voiceAcceptAudio)return;// 打断后迟到的音频包直接丢弃，不再出声
+  voiceQueue.push(blob);drainVoiceQueue();
+}
+function drainVoiceQueue(){
+  if(voiceAudio||!voiceQueue.length)return;
+  const url=URL.createObjectURL(voiceQueue.shift());const a=new Audio(url);voiceAudio=a;
+  const release=()=>{URL.revokeObjectURL(url);if(voiceAudio===a)voiceAudio=null};
+  a.onended=()=>{release();voicePlayed++;if(voiceChunksTotal>0&&voicePlayed>=voiceChunksTotal)sendVoiceProgress(0);drainVoiceQueue()};
+  a.play().catch(()=>{a.onended=null;release();voiceQueue=[];sendVoiceProgress(a.currentTime||0);$('voiceModeStatus').textContent='浏览器阻止了播放，请点击页面后重试'});
 }
 function stopVoiceMode(){
   voiceMode=false;
+  if(voiceChunksTotal>0&&voicePlayed<voiceChunksTotal)sendVoiceProgress(voiceAudio?voiceAudio.currentTime||0:0);
   if(voiceWs){try{voiceWs.close()}catch(e){}voiceWs=null}
-  if(voiceAudio){voiceAudio.pause();voiceAudio=null}
+  if(voiceAudio){voiceAudio.onended=null;voiceAudio.pause();voiceAudio=null}
+  voiceQueue=[];voiceChunksTotal=0;voicePlayed=0;voiceAcceptAudio=false;
   $('voiceModeBtn').textContent='🎙️ 开启纯语音对话';$('voiceModeStatus').textContent='免按钮，说"阿伴阿伴"唤醒我';
   $('micBtn').disabled=micMode===null;$('sendBtn').disabled=false;
   if(robotState!=='idle')setRobotState('idle');

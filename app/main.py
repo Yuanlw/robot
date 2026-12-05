@@ -20,7 +20,7 @@ from .db import init_db, list_events, record_event, get_conversation_memory, sav
 from .commands import parse_reminder
 from .face import FaceService
 from .reminders import cancel, create, due_now, list_active, mark_delivered, update
-from .voice import VoiceService
+from .voice import VoiceService, split_sentences
 from .llm import LLMService
 from .config import settings
 from .harness import agent
@@ -46,6 +46,40 @@ conversation_histories: dict[str, dict[str, object]] = {}
 conversation_lock = threading.Lock()
 RECENT_CONVERSATION_MESSAGES = 8
 MAX_CONVERSATION_MESSAGES = 20
+
+# 播放位置截断（"你听到的才算数"）：语音回答被打断时，记下用户实际听到/没听到的部分，
+# 下一轮（无论语音还是文字）注入 app_state，让模型记忆与用户听觉对齐。
+interrupted_notes: dict[str, dict] = {}
+
+
+def interrupted_extra(session_id: str) -> dict | None:
+    note = interrupted_notes.pop(session_id, None)
+    return {"interrupted_last_reply": note} if note else None
+
+
+def heard_text(turn: dict | None, played_chunks, partial_seconds) -> str:
+    """把播放进度映射成"用户实际听到的文本"：已播完的句子 + 当前句按播放时长比例折算。
+
+    句边界是精确的；句内按字符比例折算是近似（无词级时间戳），宁可少记不多记。
+    """
+    if not turn:
+        return ""
+    sentences = turn["sentences"]
+    durations = turn.get("durations") or []
+    try:
+        k = int(played_chunks or 0)
+    except (TypeError, ValueError):
+        k = 0
+    k = max(0, min(k, len(sentences)))
+    heard = "".join(sentences[:k])
+    if k < len(sentences) and k < len(durations) and durations[k] > 0:
+        try:
+            seconds = float(partial_seconds or 0)
+        except (TypeError, ValueError):
+            seconds = 0.0
+        ratio = max(0.0, min(seconds / durations[k], 1.0))
+        heard += sentences[k][: int(len(sentences[k]) * ratio)]
+    return heard
 
 
 async def reminder_loop():
@@ -475,7 +509,8 @@ async def stt(audio: UploadFile = File(...)):
 async def command(text: str = Query(min_length=1, max_length=2000), session_id: str = Query(default='default', min_length=1, max_length=100), identity_revision: int | None = None):
     if settings.agent_backend == 'harness':
         try:
-            return await agent.run(session_id, text, expected_revision=identity_revision) if identity_revision is not None else await agent.run(session_id, text)
+            return await agent.run(session_id, text, expected_revision=identity_revision,
+                                   extra_app_state=interrupted_extra(session_id))
         except RuntimeError as exc:
             raise HTTPException(503, str(exc)) from exc
     return await asyncio.to_thread(legacy_command, text)
@@ -589,7 +624,8 @@ async def stream_command(text: str = Query(min_length=1, max_length=2000), sessi
             scope_key = identity.current(session_id)['scope_key']
             record_turn(scope_key, 'user', text)
             reply_parts, finished = [], False
-            async for event in agent.stream(session_id, text, expected_revision=identity_revision):
+            async for event in agent.stream(session_id, text, expected_revision=identity_revision,
+                                            extra_app_state=interrupted_extra(session_id)):
                 if event.get('type') == 'delta':
                     reply_parts.append(event.get('text', ''))
                 elif event.get('type') == 'done':
@@ -1008,6 +1044,7 @@ async def ws_voice(websocket: WebSocket):
     vs = realtime_voice.create_session()
     send_lock = asyncio.Lock()
     proc_task: asyncio.Task | None = None
+    turn_state: dict | None = None  # 本轮句子/音频时长/归属，供"听到才算数"结算
 
     async def send(payload):
         async with send_lock:
@@ -1021,8 +1058,26 @@ async def ws_voice(websocket: WebSocket):
         vs.set_state("listening")
         await send({"type": "state", "state": vs.state, "engaged": vs.engaged})
 
+    def finalize_turn(progress):
+        """按播放进度结算本轮：转录只记用户实际听到的部分；被打断则给下一轮
+        留下"没听到什么"的事实（播放位置截断，防模型以为全文都说过）。"""
+        nonlocal turn_state
+        if turn_state is None:
+            return
+        heard = heard_text(turn_state, progress.get("played_chunks"), progress.get("partial_seconds"))
+        full = turn_state["reply"]
+        if heard.strip():
+            record_turn(turn_state["scope_key"], "assistant", heard)
+        if heard != full:
+            rest = full[len(heard):] if full.startswith(heard) else full
+            interrupted_notes[session_id] = {"heard": heard, "not_heard": rest}
+        turn_state = None
+
     async def process(pcm):
+        nonlocal turn_state
         try:
+            if turn_state is not None:
+                finalize_turn({})  # 上一轮进度回执没到就被新一轮顶掉：保守按未听到结算
             await send({"type": "state", "state": "thinking"})
             # 声纹过滤：只回应已录入成员本人的声音，他人/音乐直接忽略（不调 STT/模型）
             if voiceprint.available():
@@ -1039,9 +1094,12 @@ async def ws_voice(websocket: WebSocket):
                 await back_to_listening()
                 return
             await send({"type": "transcript", "text": text})
+            scope_key = identity.current(session_id)["scope_key"]
+            record_turn(scope_key, "user", text)
             closing = any(p in text for p in realtime.CLOSE_PHRASES)
             rev = identity.current(session_id)["revision"]
-            result = await agent.run(session_id, text, expected_revision=rev)
+            result = await agent.run(session_id, text, expected_revision=rev,
+                                     extra_app_state=interrupted_extra(session_id))
             reply = result.get("reply", "")
             await send({"type": "reply", "text": reply, "drafts": result.get("drafts", [])})
 
@@ -1055,15 +1113,26 @@ async def ws_voice(websocket: WebSocket):
             if not reply:
                 await end_turn()
                 return
-            audio = await asyncio.to_thread(voice.synthesize, reply)
+            # 句子级流水线：逐句合成、合成好立刻发，客户端播放与下一句合成在时间上
+            # 重叠——首响从"整段 TTS"降为"第一句 TTS"（Argmax 实测长句 8.3s/短句 3.4s）。
+            # 不并行合成：VoiceService._lock 本就串行，播放侧重叠已拿到流水线收益。
+            sentences = split_sentences(reply)
+            turn_state = {"sentences": sentences, "durations": [], "reply": reply, "scope_key": scope_key}
+            await send({"type": "reply_audio", "chunks": len(sentences)})
             vs.set_state("speaking")
             await send({"type": "state", "state": "speaking"})
-            await send_bytes(audio)
-            # 兜底：浏览器若未回 playback_done（如自动播放被阻），按音频时长自动恢复听
-            with wave.open(io.BytesIO(audio)) as w:
-                duration = w.getnframes() / w.getframerate()
-            await asyncio.sleep(duration + 0.8)
+            total = 0.0
+            for sentence in sentences:
+                audio = await asyncio.to_thread(voice.synthesize, sentence)
+                with wave.open(io.BytesIO(audio)) as w:
+                    duration = w.getnframes() / w.getframerate()
+                turn_state["durations"].append(duration)
+                total += duration
+                await send_bytes(audio)
+            # 兜底：浏览器若未回 playback_done（如自动播放被阻），按总音频时长自动恢复听
+            await asyncio.sleep(total + 0.8)
             if vs.state == "speaking":
+                finalize_turn({"played_chunks": len(sentences), "partial_seconds": 0})
                 await end_turn()
         except asyncio.CancelledError:
             raise
@@ -1083,7 +1152,8 @@ async def ws_voice(websocket: WebSocket):
                     if event["type"] == "wake":
                         await send({"type": "wake"})
                     elif event["type"] == "barge_in":
-                        # 用户在机器人说话时喊唤醒词 → 打断：停掉播放兜底计时，通知前端立即停播
+                        # 说话/思考/合成期间喊唤醒词 → 打断：取消在途任务（模型生成、
+                        # 合成线程的结果不再发送），通知前端立即停播并上报播放进度
                         if proc_task and not proc_task.done():
                             proc_task.cancel()
                         await send({"type": "barge_in"})
@@ -1095,6 +1165,8 @@ async def ws_voice(websocket: WebSocket):
             elif msg.get("text") is not None:
                 ctrl = json.loads(msg["text"])
                 if ctrl.get("type") == "playback_done":
+                    # 自然播完或被打断都会带播放进度回执：先按"听到才算数"结算本轮
+                    finalize_turn(ctrl)
                     if vs.state == "speaking":
                         await back_to_listening()
                     # 播放已确认完成 → 取消兜底计时任务，否则它仍 sleep 占用 proc_task，
@@ -1102,6 +1174,7 @@ async def ws_voice(websocket: WebSocket):
                     if proc_task and not proc_task.done():
                         proc_task.cancel()
                 elif ctrl.get("type") == "stop":
+                    finalize_turn(ctrl)
                     if proc_task and not proc_task.done():
                         proc_task.cancel()
                     await back_to_listening()
@@ -1110,3 +1183,4 @@ async def ws_voice(websocket: WebSocket):
     finally:
         if proc_task and not proc_task.done():
             proc_task.cancel()
+        finalize_turn({})  # 断连时未结算的轮次：保守按未听到处理，不留悬空转录

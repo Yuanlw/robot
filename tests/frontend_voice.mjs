@@ -1,4 +1,8 @@
 // 学习模式纯语音对话前端逻辑测试（node 真跑 web.html 的语音函数，不依赖真实麦克风/WS）。
+// 契约（句子级流水线 + 听到才算数）：
+//   reply_audio 告知总句数 → 二进制 WAV 排队顺序播 → 全部播完发 playback_done(played_chunks=N)；
+//   barge_in/退出 → 立即停播清队列，发 playback_done 带实际进度（played_chunks/partial_seconds）；
+//   打断后迟到的音频包必须丢弃。
 // 用法：node tests/frontend_voice.mjs （由 tests/test_frontend_voice.py 接入 unittest）
 import fs from 'node:fs';
 import path from 'node:path';
@@ -11,7 +15,7 @@ function extract(name) {
   if (start < 0) throw new Error('找不到函数 ' + name);
   return html.slice(start, html.indexOf('\n}', start) + 2);
 }
-const src = ['handleVoiceMsg', 'playVoiceAudio', 'stopVoiceMode'].map(extract).join('\n');
+const src = ['handleVoiceMsg', 'bargeInVoice', 'sendVoiceProgress', 'playVoiceAudio', 'drainVoiceQueue', 'stopVoiceMode'].map(extract).join('\n');
 
 let failed = 0;
 function check(name, cond, detail) {
@@ -19,8 +23,9 @@ function check(name, cond, detail) {
   if (!cond) failed++;
 }
 
-function makeEnv() {
+function makeEnv(opts = {}) {
   const calls = { state: [], msgs: [], sent: [], btnText: [], status: [] };
+  const audios = [];
   globalThis.$ = (id) => ({
     set textContent(v) { if (id === 'voiceModeBtn') calls.btnText.push(v); if (id === 'voiceModeStatus') calls.status.push(v); },
     get textContent() { return ''; },
@@ -35,16 +40,22 @@ function makeEnv() {
   globalThis.voiceMode = true;
   globalThis.voiceWs = { readyState: 1, send: (m) => calls.sent.push(m), close: () => {} };
   globalThis.voiceAudio = null;
+  globalThis.voiceQueue = [];
+  globalThis.voiceChunksTotal = 0;
+  globalThis.voicePlayed = 0;
+  globalThis.voiceAcceptAudio = false;
   globalThis.URL.createObjectURL = () => 'blob:x';
   globalThis.URL.revokeObjectURL = () => {};
   globalThis.Audio = class {
-    constructor() { this.onended = null; }
-    play() { queueMicrotask(() => this.onended && this.onended()); return Promise.resolve(); }
-    pause() {}
+    constructor() { this.onended = null; this.currentTime = 0; this.paused = false; audios.push(this); }
+    play() { return opts.blockPlay ? Promise.reject(new Error('blocked')) : Promise.resolve(); }
+    pause() { this.paused = true; }
   };
-  const fns = eval(src + '\n({handleVoiceMsg, playVoiceAudio, stopVoiceMode})');
-  return { calls, ...fns };
+  const fns = eval(src + '\n({handleVoiceMsg, bargeInVoice, sendVoiceProgress, playVoiceAudio, drainVoiceQueue, stopVoiceMode})');
+  const progress = () => calls.sent.map(m => JSON.parse(m)).filter(m => m.type === 'playback_done');
+  return { calls, audios, progress, ...fns };
 }
+const tick = () => new Promise(r => setImmediate(r));
 
 // 1) 状态消息映射
 {
@@ -61,31 +72,56 @@ function makeEnv() {
   check('转录显示为用户气泡', env.calls.msgs.some(m => m[0] === '你好' && m[1] === 'user'), JSON.stringify(env.calls.msgs));
   check('回答显示为机器人气泡', env.calls.msgs.some(m => m[0] === '你好呀' && m[1] === 'bot'), JSON.stringify(env.calls.msgs));
 }
-// 3) 播放完毕回 playback_done
+// 3) 句子级排队：两句顺序播，全部播完才发一次 playback_done(played_chunks=2)
 {
   const env = makeEnv();
-  env.playVoiceAudio({});
-  await new Promise(r => setImmediate(r));
-  check('播放完毕发送 playback_done', env.calls.sent.some(m => JSON.parse(m).type === 'playback_done'), JSON.stringify(env.calls.sent));
+  env.handleVoiceMsg({ type: 'reply_audio', chunks: 2 });
+  env.playVoiceAudio({}); env.playVoiceAudio({});
+  check('第二句排队不抢播', env.audios.length === 1, 'audios=' + env.audios.length);
+  env.audios[0].onended();
+  check('第一句播完接着播第二句', env.audios.length === 2, 'audios=' + env.audios.length);
+  check('未播完不发 playback_done', env.progress().length === 0, JSON.stringify(env.calls.sent));
+  env.audios[1].onended();
+  const p = env.progress();
+  check('全部播完发一次 playback_done', p.length === 1 && p[0].played_chunks === 2 && p[0].partial_seconds === 0, JSON.stringify(p));
 }
-// 4) 退出复位
+// 4) barge_in 打断：立即停播清队列，按实际进度上报（听到才算数）
 {
   const env = makeEnv();
+  env.handleVoiceMsg({ type: 'reply_audio', chunks: 2 });
+  env.playVoiceAudio({}); env.playVoiceAudio({});
+  env.audios[0].currentTime = 0.4;
+  env.handleVoiceMsg({ type: 'barge_in' });
+  check('barge_in 立即停播', env.audios[0].paused === true, JSON.stringify(env.audios[0]));
+  check('barge_in 清队列不再播第二句', env.audios.length === 1, 'audios=' + env.audios.length);
+  const p = env.progress();
+  check('barge_in 上报实际进度', p.length === 1 && p[0].played_chunks === 0 && p[0].partial_seconds === 0.4, JSON.stringify(p));
+  check('barge_in 转倾听', env.calls.state.includes('listening'), JSON.stringify(env.calls.state));
+  env.playVoiceAudio({});
+  check('打断后迟到的音频包被丢弃', env.audios.length === 1, 'audios=' + env.audios.length);
+}
+// 5) 自动播放被阻：必须上报进度（不静默挂起），并给出可见提示
+{
+  const env = makeEnv({ blockPlay: true });
+  env.handleVoiceMsg({ type: 'reply_audio', chunks: 1 });
+  env.playVoiceAudio({});
+  await tick();
+  check('播放被阻也发进度回执', env.progress().length === 1, JSON.stringify(env.calls.sent));
+  check('播放被阻有可见提示', env.calls.status.some(t => t.includes('阻止了播放')), JSON.stringify(env.calls.status));
+}
+// 6) 退出复位： mid-playback 退出先上报进度再关连接
+{
+  const env = makeEnv();
+  env.handleVoiceMsg({ type: 'reply_audio', chunks: 2 });
+  env.playVoiceAudio({});
+  env.audios[0].currentTime = 0.7;
   env.stopVoiceMode();
+  const p = env.progress();
+  check('退出前上报播放进度', p.length === 1 && p[0].partial_seconds === 0.7, JSON.stringify(p));
   check('退出后按钮文案复位', env.calls.btnText.some(t => t.includes('开启纯语音对话')), JSON.stringify(env.calls.btnText));
   check('退出后状态归 idle', env.calls.state.includes('idle'), JSON.stringify(env.calls.state));
 }
-// 5) barge_in 打断：立即停播、转倾听、不发 playback_done
-{
-  const env = makeEnv();
-  let paused = 0;
-  globalThis.voiceAudio = { pause: () => { paused++; }, onended: () => {} };
-  env.handleVoiceMsg({ type: 'barge_in' });
-  check('barge_in 立即停播', paused === 1, 'paused=' + paused);
-  check('barge_in 转倾听', env.calls.state.includes('listening'), JSON.stringify(env.calls.state));
-  check('barge_in 不发 playback_done', !env.calls.sent.some(m => JSON.parse(m).type === 'playback_done'), JSON.stringify(env.calls.sent));
-}
-// 6) 长对话参与态：免唤醒提示 + 退出提示
+// 7) 长对话参与态：免唤醒提示 + 退出提示
 {
   const env = makeEnv();
   env.handleVoiceMsg({ type: 'state', state: 'engaged_listening', engaged: true });
