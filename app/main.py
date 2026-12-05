@@ -105,6 +105,64 @@ async def interjection_relevant(scope_key: str, text: str) -> bool:
     return "不相关" not in verdict
 
 
+# ===== 学习模式语音闸门：学习时间不陪玩，简短督促；休息阶段可以聊 =====
+
+STUDY_JUDGE_SECONDS = 8.0
+STUDY_NUDGES = (
+    "现在是学习时间哦，先专心把手头的任务做完，休息的时候我们再聊。",
+    "这个话题先存起来，学完了再聊，我休息时陪你。",
+    "先把心思放回书本上~做完这一项就告诉我，我帮你记下来。",
+)
+
+
+def study_nudge_text(count: int) -> str:
+    """督促话术：轮换不唠叨；每满 3 次分心升级一次'小目标'支持（磨蹭的孩子需要
+    具体可完成的小台阶，而不是重复的'专心点'），升级之间继续轮换。"""
+    if count >= 3 and count % 3 == 0:
+        return "你已经分心好几次啦。我们定个小目标：再专注十分钟，把这一项做完，然后好好休息一下，好不好？你可以的！"
+    return STUDY_NUDGES[(count - 1) % len(STUDY_NUDGES)]
+
+
+async def study_related(scope_key: str, text: str) -> bool:
+    """学习相关性判定：作业/知识/学习安排算相关，玩耍闲聊算无关。
+    失败/超时/未配置保守判相关——误督促比多答一句更伤学习体验。"""
+    if not llm.enabled:
+        return True
+    turns = list_turns(scope_key, 4)
+    context = "\n".join(f"{'用户' if t['role'] == 'user' else '机器人'}: {t['text']}" for t in turns) or "（此前没有对话）"
+    messages = [
+        {"role": "system", "content": "你是家庭机器人的学习模式判定器。孩子正在学习时间。判断这句话是否与学习相关：作业或知识问题、听写朗读背诵、学习安排（休息/延长/写完了/想歇一下）、汇报学习进度都算相关；讲故事、玩游戏、讲笑话、聊动画玩具等玩耍闲聊请求算不相关。只回答两个字：相关 或 不相关。"},
+        {"role": "user", "content": f"最近的对话：\n{context}\n\n孩子说：{text}\n\n相关还是不相关？"},
+    ]
+    try:
+        verdict = await asyncio.wait_for(
+            asyncio.to_thread(lambda: "".join(llm.stream_messages(messages))),
+            timeout=STUDY_JUDGE_SECONDS)
+    except Exception:
+        return True
+    return "不相关" not in verdict
+
+
+async def study_chat_gate(person_id: int, scope_key: str, text: str) -> str | None:
+    """返回督促话术（不陪玩、不进模型），None=正常对话。
+
+    只对本人话语、活动会话的'学习'阶段生效；休息阶段允许聊，
+    学习相关问题照常回答。分心记 offtopic 事件（督促升级+报告用）。
+    """
+    if not settings.study_enabled:
+        return None
+    sess = study.get_current_session(person_id)
+    if not sess:
+        return None
+    elapsed = study.compute_elapsed(sess)
+    if elapsed["current_phase"] != "study":
+        return None
+    if await study_related(scope_key, text):
+        return None
+    study.record_offtopic(sess["id"], text)
+    return study_nudge_text(study.offtopic_count(sess["id"]))
+
+
 async def reminder_loop():
     last_suppressed: dict = {}
     while True:
@@ -160,7 +218,8 @@ async def study_loop():
                     return None
 
             needs = study.sessions_needing_reminder(
-                settings.study_focus_minutes, settings.study_break_minutes, threshold_resolver=resolver)
+                settings.study_focus_minutes, settings.study_break_minutes, threshold_resolver=resolver,
+                water_minutes=settings.study_water_minutes)
             for item in needs:
                 sess = item['session']
                 reminder_type = item['type']
@@ -169,7 +228,7 @@ async def study_loop():
                     study.pause_session(sess['id'])
                 elif reminder_type == 'resume_time':
                     study.resume_session(sess['id'])
-                prio = speech.PRIORITY_GENTLE if reminder_type == 'gentle' else speech.PRIORITY_STUDY
+                prio = speech.PRIORITY_GENTLE if reminder_type in ('gentle', 'water') else speech.PRIORITY_STUDY
                 res = speech_channel.submit(spoken, prio, fresh_seconds=120)
                 study.record_reminder(sess['id'], reminder_type, str(item['elapsed']['phase_elapsed_seconds'] // 60))
                 record_event("study_reminder", {"session_id": sess['id'], "type": reminder_type,
@@ -1119,8 +1178,8 @@ async def ws_voice(websocket: WebSocket):
             ident = identity.current(session_id)
             scope_key = ident["scope_key"]
             current = ident["person"]
-            extra = interrupted_extra(session_id) or {}
             closing = any(p in text for p in realtime.CLOSE_PHRASES)
+            interjection_speaker = None
             if speaker_info and current and speaker_info["person_id"] != current["id"]:
                 # 第三方家人插话：话题闸门——与当前讨论相关才加入，不相关不回应
                 if not await interjection_relevant(scope_key, text):
@@ -1131,12 +1190,21 @@ async def ws_voice(websocket: WebSocket):
                 # 标注说话人：转录/模型上下文都写明是谁插话；带标注的文本不会命中
                 # explicit_confirmation 整句集合——家人插话不能替当前成员确认提醒。
                 text = f"{speaker_info['name']}（插话）：{text}"
-                extra["interjection_speaker"] = speaker_info["name"]
+                interjection_speaker = speaker_info["name"]
                 closing = False  # 第三方说"再见"不结束当前成员的对话
             await send({"type": "transcript", "text": text})
             record_turn(scope_key, "user", text)
-            result = await agent.run(session_id, text, expected_revision=ident["revision"],
-                                     extra_app_state=extra or None)
+            # 学习模式闸门：本人学习时间聊无关的不陪玩，改简短督促（休息阶段可聊）
+            nudge = (await study_chat_gate(current["id"], scope_key, text)
+                     if current and not interjection_speaker else None)
+            if nudge:
+                result = {"reply": nudge, "drafts": []}
+            else:
+                extra = interrupted_extra(session_id) or {}
+                if interjection_speaker:
+                    extra["interjection_speaker"] = interjection_speaker
+                result = await agent.run(session_id, text, expected_revision=ident["revision"],
+                                         extra_app_state=extra or None)
             reply = result.get("reply", "")
             await send({"type": "reply", "text": reply, "drafts": result.get("drafts", [])})
 

@@ -57,6 +57,11 @@ def init_study_db():
             created_at TEXT NOT NULL,
             UNIQUE(person_id, period_start, period_type)
         )''')
+        # 分心计数列（旧库迁移，重复执行安全；必须在建表之后）
+        try:
+            c.execute("ALTER TABLE study_analytics ADD COLUMN offtopic_count INTEGER")
+        except Exception:
+            pass  # 列已存在
 
 
 def start_session(person_id: int) -> dict:
@@ -186,6 +191,23 @@ def record_reminder(session_id: int, reminder_type: str, data: str = None):
         )
 
 
+def record_offtopic(session_id: int, text: str):
+    """记录一次学习时分心（聊无关话题被督促）。只存截断文本供本机报告，不上云。"""
+    with connection() as c:
+        c.execute(
+            "INSERT INTO study_events(session_id,event_type,event_data,created_at) VALUES(?,'offtopic',?,?)",
+            (session_id, (text or '')[:60], now_iso())
+        )
+
+
+def offtopic_count(session_id: int) -> int:
+    """本会话累计分心次数（督促 escalation 与报告用）。"""
+    with connection() as c:
+        return c.execute(
+            "SELECT COUNT(*) FROM study_events WHERE session_id=? AND event_type='offtopic'",
+            (session_id,)).fetchone()[0]
+
+
 def compute_elapsed(session: dict, now: datetime = None) -> dict:
     """计算已学习时长和已休息时长（秒）。
     
@@ -267,6 +289,15 @@ def _phase_start(session: dict, now: datetime) -> datetime:
     return base
 
 
+def _last_water(session_id: int) -> datetime | None:
+    """最近一次喝水提醒时间（学习阶段内每 water_minutes 一次）。"""
+    with connection() as c:
+        row = c.execute(
+            "SELECT created_at FROM study_events WHERE session_id=? AND event_type='reminder' "
+            "AND event_data LIKE 'water:%' ORDER BY id DESC LIMIT 1", (session_id,)).fetchone()
+    return datetime.fromisoformat(row[0]) if row else None
+
+
 def _gentled_after(session: dict, phase_start: datetime) -> bool:
     """本阶段是否已经柔性提醒过（避免重复骚扰）。"""
     with connection() as c:
@@ -279,13 +310,15 @@ def _gentled_after(session: dict, phase_start: datetime) -> bool:
 
 
 def sessions_needing_reminder(focus_minutes: int, break_minutes: int,
-                              threshold_resolver=None, now: datetime = None) -> list[dict]:
+                              threshold_resolver=None, now: datetime = None,
+                              water_minutes: int = 45) -> list[dict]:
     """返回需要主动行动的会话列表（第一期：自适应）。
 
     每项 {'session', 'type', 'elapsed', 'spoken'}，type：
     - 'gentle'：到点前 5 分钟柔性确认（仅对历史上常延长的孩子）
     - 'break_time'：专注到点，提醒休息并自动进入休息
     - 'resume_time'：休息到点，提醒回来继续并自动恢复
+    - 'water'：学习阶段每 water_minutes 分钟提醒喝水（0=关闭）
 
     threshold_resolver(person_id) -> {'focus_minutes','break_minutes','extend_prone'}；
     不提供时用固定参数（第 0 期行为）。延长语义：'再给我N分钟'把到点时间推为
@@ -341,12 +374,20 @@ def sessions_needing_reminder(focus_minutes: int, break_minutes: int,
                       if phase == 'study' else f"{prefix}休息够了，继续加油吧！")
             result.append({'session': sess, 'type': 'break_time' if phase == 'study' else 'resume_time',
                            'elapsed': elapsed, 'spoken': spoken})
-        elif phase == 'study' and limits['extend_prone'] and not _gentled_after(sess, phase_start):
-            gentle_at = due - timedelta(minutes=5)
-            if now >= gentle_at:
-                minutes_left = max(1, int((due - now).total_seconds() // 60) + 1)
-                spoken = f"{prefix}还有大约 {minutes_left} 分钟到休息时间，要继续还是先休息？"
-                result.append({'session': sess, 'type': 'gentle', 'elapsed': elapsed, 'spoken': spoken})
+        elif phase == 'study':
+            if limits['extend_prone'] and not _gentled_after(sess, phase_start):
+                gentle_at = due - timedelta(minutes=5)
+                if now >= gentle_at:
+                    minutes_left = max(1, int((due - now).total_seconds() // 60) + 1)
+                    spoken = f"{prefix}还有大约 {minutes_left} 分钟到休息时间，要继续还是先休息？"
+                    result.append({'session': sess, 'type': 'gentle', 'elapsed': elapsed, 'spoken': spoken})
+            # 喝水：学习阶段内，距上次喝水提醒（或阶段开始）满 water_minutes
+            if water_minutes > 0:
+                last_water = _last_water(sess['id'])
+                water_base = last_water if last_water and last_water >= phase_start else phase_start
+                if now >= water_base + timedelta(minutes=water_minutes):
+                    spoken = f"{prefix}学了一会儿啦，喝口水润润嗓子，接着加油。"
+                    result.append({'session': sess, 'type': 'water', 'elapsed': elapsed, 'spoken': spoken})
 
     return result
 
@@ -381,6 +422,7 @@ def compute_period_stats(person_id: int, period_start: datetime, period_end: dat
 
         extend_count = sum(1 for e in events if (e['event_data'] or '').startswith('extend:'))
         early_breaks = sum(1 for e in events if e['event_type'] == 'break')
+        offtopic_count = sum(1 for e in events if e['event_type'] == 'offtopic')
         tags = [t for e in events if e['event_type'] == 'rate' and e.get('context_tags')
                 for t in e['context_tags'].split(',')]
         tag_counts: dict[str, int] = {}
@@ -419,6 +461,7 @@ def compute_period_stats(person_id: int, period_start: datetime, period_end: dat
             "worst_time_slot": slot(worst) if worst is not None else None,
             "distraction_triggers": triggers,
             "recovery_speed_seconds": round(sum(recover_pairs) / len(recover_pairs)) if recover_pairs else None,
+            "offtopic_count": offtopic_count,
         }
         if save:
             with connection() as c:
@@ -426,13 +469,14 @@ def compute_period_stats(person_id: int, period_start: datetime, period_end: dat
                     "INSERT OR REPLACE INTO study_analytics(person_id,period_start,period_end,period_type,"
                     "total_study_minutes,total_break_minutes,total_sessions,completed_sessions,interrupted_sessions,"
                     "avg_focus_minutes,max_focus_minutes,extend_count,early_break_count,best_time_slot,worst_time_slot,"
-                    "distraction_triggers,recovery_speed_seconds,created_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "distraction_triggers,recovery_speed_seconds,created_at,offtopic_count) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (person_id, ps, pe, period_type, stats["total_study_minutes"], stats["total_break_minutes"],
                      stats["total_sessions"], stats["completed_sessions"], stats["interrupted_sessions"],
                      stats["avg_focus_minutes"], stats["max_focus_minutes"], stats["extend_count"],
                      stats["early_break_count"], stats["best_time_slot"], stats["worst_time_slot"],
-                     str(triggers) if triggers else None, stats["recovery_speed_seconds"], now_iso()))
+                     str(triggers) if triggers else None, stats["recovery_speed_seconds"], now_iso(),
+                     stats["offtopic_count"]))
     return stats
 
 

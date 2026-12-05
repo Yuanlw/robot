@@ -44,6 +44,8 @@ class Settings(BaseSettings):
     study_focus_minutes: int = 20
     study_break_minutes: int = 5
     study_max_reminders_per_hour: int = 6
+    # 学习阶段喝水提醒间隔（分钟，0=关闭）
+    study_water_minutes: int = 45
 
     # 坐姿守护（第二期 2A：默认关闭；画面仅本机内存分析，不落盘不上传）
     vision_enabled: bool = False

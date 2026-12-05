@@ -188,6 +188,48 @@ class ReportTests(StudyCase):
         self.assertIn('这个周期还没有学习记录', report['markdown'])
 
 
+class OfftopicAndWaterTests(StudyCase):
+    """学习模式语音督促配套：分心计数、喝水提醒、报告反馈。"""
+
+    def test_offtopic_record_and_count(self):
+        sid = study.start_session(1)['id']
+        self.assertEqual(study.offtopic_count(sid), 0)
+        study.record_offtopic(sid, '给我讲个故事')
+        study.record_offtopic(sid, '陪我玩游戏')
+        self.assertEqual(study.offtopic_count(sid), 2)
+
+    def test_water_reminder_interval(self):
+        started = datetime.now().astimezone() - timedelta(minutes=50)
+        sid = self.make_session(1, started)
+        # focus 120 分钟避免休息提醒干扰：学习 50 分钟 ≥ 45 → 喝水
+        needs = study.sessions_needing_reminder(120, 5, water_minutes=45)
+        self.assertEqual([n['type'] for n in needs], ['water'])
+        self.assertIn('喝口水', needs[0]['spoken'])
+        study.record_reminder(sid, 'water', '50')
+        self.assertEqual(study.sessions_needing_reminder(120, 5, water_minutes=45), [])
+        later = datetime.now().astimezone() + timedelta(minutes=46)
+        needs = study.sessions_needing_reminder(120, 5, now=later, water_minutes=45)
+        self.assertEqual([n['type'] for n in needs], ['water'])
+
+    def test_water_disabled_and_break_phase(self):
+        started = datetime.now().astimezone() - timedelta(minutes=50)
+        sid = self.make_session(1, started)
+        self.assertEqual(study.sessions_needing_reminder(120, 5, water_minutes=0), [])
+        study.pause_session(sid)  # 休息阶段不提醒喝水
+        self.assertEqual(study.sessions_needing_reminder(120, 5, water_minutes=45), [])
+
+    def test_period_stats_and_report_count_offtopic(self):
+        started = datetime.now().astimezone() - timedelta(minutes=30)
+        sid = self.make_session(1, started)
+        study.record_offtopic(sid, '玩')
+        stats = study.compute_period_stats(1, started - timedelta(minutes=1),
+                                           datetime.now().astimezone() + timedelta(minutes=1), 'weekly')
+        self.assertEqual(stats['offtopic_count'], 1)
+        report = study_report.build_report(1, '孩子', 'week')
+        self.assertIn('无关话题', report['markdown'])
+        self.assertIn('小目标', report['markdown'])
+
+
 if __name__ == '__main__':
     unittest.main()
 

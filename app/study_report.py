@@ -58,6 +58,8 @@ def build_report(person_id: int, person_name: str, period: str = 'week') -> dict
         insights.append(f"- 💤 你平均休息 {profile['avg_recovery_minutes']} 分钟能恢复状态")
     if profile['distraction_patterns']:
         insights.append(f"- 🧩 常见状态标签：{'、'.join(profile['distraction_patterns'])}")
+    if stats.get('offtopic_count'):
+        insights.append(f"- 🎯 学习时聊了 {stats['offtopic_count']} 次无关话题：试试开始前先定个小目标（比如先写完这一页），完成了告诉阿伴")
     if insights:
         lines += ["## 发现的规律", "", *insights, ""]
 
