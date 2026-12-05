@@ -9,6 +9,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 import wave
 from pathlib import Path
@@ -21,7 +22,7 @@ os.environ.setdefault('ROBOT_DATA_DIR', _test_data.name)
 os.environ.setdefault('ROBOT_LLM_API_KEY', '')
 from fastapi.testclient import TestClient
 from app.main import (app, agent, voice, llm, heard_text, interrupted_notes, interjection_relevant,
-                      STUDY_NUDGES, study_nudge_text, study_related)
+                      STUDY_MODE_PRINCIPLE, study_related)
 from app import agent_store, bailian, identity, realtime, speaker, study
 from app.config import settings
 from app.db import init_db, list_turns
@@ -447,13 +448,14 @@ class VoiceWsTests(unittest.TestCase):
         ws.receive_json()  # state
         return reply
 
-    def test_study_mode_offtopic_gets_nudge_not_play(self):
-        """学习时间聊无关的：不陪玩（不调模型），给简短督促，分心计数+1。"""
+    def test_study_mode_offtopic_principle_to_model_and_logged(self):
+        """学习时间聊无关的：原则指令进模型（怎么督促由模型按上下文决定），
+        判定器后台只记分心，不拦内容。"""
         pid = self._bind_person('孩子-' + self._testMethodName)
         study.init_study_db()
         sess = study.start_session(pid)
         fake = FakeSession([endpoint_event()])
-        run_mock = AsyncMock(return_value={'reply': '不该陪玩。', 'drafts': []})
+        run_mock = AsyncMock(return_value={'reply': '故事先存起来，写完这页我陪你。', 'drafts': []})
         with self.client.websocket_connect('/ws/voice?session_id=' + self.session) as ws:
             for p in self._study_patches(fake, run_mock, '不相关', '给我讲个故事'):
                 p.start()
@@ -463,21 +465,26 @@ class VoiceWsTests(unittest.TestCase):
             ws.receive_json()  # thinking
             self.assertEqual(ws.receive_json()['text'], '给我讲个故事')
             reply = self._consume_reply(ws)
-            self.assertEqual(reply['text'], STUDY_NUDGES[0])
-            run_mock.assert_not_called()
+            self.assertEqual(reply['text'], '故事先存起来，写完这页我陪你。')
+            extra = run_mock.call_args.kwargs.get('extra_app_state')
+            self.assertEqual(extra['app_instruction'], STUDY_MODE_PRINCIPLE)
+            self.assertEqual(extra['study_mode']['本次会话分心次数'], 0)
+            for _ in range(40):  # 后台分心记录是并行任务，等它落库
+                if study.offtopic_count(sess['id']) >= 1:
+                    break
+                time.sleep(0.05)
             self.assertEqual(study.offtopic_count(sess['id']), 1)
-            scope = identity.current(self.session)['scope_key']
-            self.assertEqual(list_turns(scope)[-1]['text'], STUDY_NUDGES[0])
 
-    def test_study_mode_repeat_offtopic_escalates_to_small_goal(self):
-        """连续分心 ≥3 次：督促升级为'小目标'支持（磨蹭的孩子需要具体小台阶）。"""
+    def test_study_mode_offtopic_count_in_context(self):
+        """分心次数作为状态事实进上下文：模型据此自己升级'小目标'（原则里有），
+        不再是罐头话术。"""
         pid = self._bind_person('孩子-' + self._testMethodName)
         study.init_study_db()
         sess = study.start_session(pid)
         study.record_offtopic(sess['id'], '玩1')
         study.record_offtopic(sess['id'], '玩2')
         fake = FakeSession([endpoint_event()])
-        run_mock = AsyncMock()
+        run_mock = AsyncMock(return_value={'reply': '我们定个小目标好不好？', 'drafts': []})
         with self.client.websocket_connect('/ws/voice?session_id=' + self.session) as ws:
             for p in self._study_patches(fake, run_mock, '不相关', '陪我玩游戏'):
                 p.start()
@@ -486,13 +493,13 @@ class VoiceWsTests(unittest.TestCase):
             ws.send_bytes(b'\x00\x00' * 1600)
             ws.receive_json()
             ws.receive_json()
-            reply = self._consume_reply(ws)
-            self.assertIn('小目标', reply['text'])
-            run_mock.assert_not_called()
-            self.assertEqual(study.offtopic_count(sess['id']), 3)
+            self._consume_reply(ws)
+            extra = run_mock.call_args.kwargs.get('extra_app_state')
+            self.assertEqual(extra['study_mode']['本次会话分心次数'], 2)
+            self.assertIn('小目标', extra['app_instruction'])
 
     def test_study_mode_study_question_answers_normally(self):
-        """学习相关问题：照常进模型回答，不督促。"""
+        """学习相关问题：照常进模型回答（带学习原则，不矛盾）。"""
         pid = self._bind_person('孩子-' + self._testMethodName)
         study.init_study_db()
         study.start_session(pid)
@@ -511,7 +518,7 @@ class VoiceWsTests(unittest.TestCase):
             self.assertEqual(run_mock.call_args.args[1], '三七等于多少')
 
     def test_study_mode_break_phase_allows_chat(self):
-        """休息阶段：可以聊，不触发学习判定。"""
+        """休息阶段：可以聊，不带学习指令、不触发判定。"""
         pid = self._bind_person('孩子-' + self._testMethodName)
         study.init_study_db()
         sess = study.start_session(pid)
@@ -530,6 +537,7 @@ class VoiceWsTests(unittest.TestCase):
                 reply = self._consume_reply(ws)
                 self.assertEqual(reply['text'], '好呀，聊点什么？')
             run_mock.assert_called_once()
+            self.assertIsNone(run_mock.call_args.kwargs.get('extra_app_state'))
 
     def test_barge_in_during_processing_cancels_model(self):
         """思考期（模型还在跑）喊唤醒词：取消在途生成，不落任何 assistant 转录。"""
@@ -588,13 +596,6 @@ class InterjectionJudgeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class StudyGateUnitTests(unittest.IsolatedAsyncioTestCase):
-    def test_nudge_rotation_and_escalation(self):
-        self.assertEqual(study_nudge_text(1), STUDY_NUDGES[0])
-        self.assertEqual(study_nudge_text(2), STUDY_NUDGES[1])
-        self.assertEqual(study_nudge_text(4), STUDY_NUDGES[0])  # 轮换不唠叨
-        self.assertIn('小目标', study_nudge_text(3))
-        self.assertIn('小目标', study_nudge_text(9))
-
     async def test_study_related_parsing_fail_open(self):
         with patch('app.main.list_turns', return_value=[]), patch.object(llm, '_client', object()):
             with patch.object(llm, 'stream_messages', return_value=iter(['不相关'])):

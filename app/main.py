@@ -105,22 +105,51 @@ async def interjection_relevant(scope_key: str, text: str) -> bool:
     return "不相关" not in verdict
 
 
-# ===== 学习模式语音闸门：学习时间不陪玩，简短督促；休息阶段可以聊 =====
+# ===== 学习模式：原则进提示词，模型自己督促；判定器只在后台记分心 =====
+# 设计判据（2026-12-05 Chris 拍板）：规则守边界（隐私/确认/时序），原则管内容。
+# 罐头督促话术接不住情绪（孩子说"我好累"回"先专心"= 只讲规则不讲原则），已删除；
+# 改为把学习的状态事实 + 本轮原则指令交给模型，由它按上下文决定怎么回应。
 
 STUDY_JUDGE_SECONDS = 8.0
-STUDY_NUDGES = (
-    "现在是学习时间哦，先专心把手头的任务做完，休息的时候我们再聊。",
-    "这个话题先存起来，学完了再聊，我休息时陪你。",
-    "先把心思放回书本上~做完这一项就告诉我，我帮你记下来。",
+STUDY_MODE_PRINCIPLE = (
+    "学习进行中：不满足玩耍闲聊请求（故事、游戏、笑话等），用一两句话温和而坚定地把话题带回学习；"
+    "先共情再引导（比如说累了就建议先休息几分钟）；与学习相关的问题照常认真回答；"
+    "不要说教、不要唠叨，像家人一样自然。若本次会话分心次数已到 3 次或更多，"
+    "主动提出一个具体小目标（比如再专注十分钟把这一项做完），完成后好好休息。"
 )
 
+_background_tasks: set[asyncio.Task] = set()
 
-def study_nudge_text(count: int) -> str:
-    """督促话术：轮换不唠叨；每满 3 次分心升级一次'小目标'支持（磨蹭的孩子需要
-    具体可完成的小台阶，而不是重复的'专心点'），升级之间继续轮换。"""
-    if count >= 3 and count % 3 == 0:
-        return "你已经分心好几次啦。我们定个小目标：再专注十分钟，把这一项做完，然后好好休息一下，好不好？你可以的！"
-    return STUDY_NUDGES[(count - 1) % len(STUDY_NUDGES)]
+
+def _spawn(coro):
+    """后台任务（分心记录等）：不阻塞对话，失败不影响本轮。"""
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
+
+
+def study_mode_state(person_id: int) -> dict | None:
+    """学习模式状态事实：本人 + 活动会话 + '学习'阶段才返回；休息阶段可自由聊。"""
+    if not settings.study_enabled:
+        return None
+    sess = study.get_current_session(person_id)
+    if not sess:
+        return None
+    elapsed = study.compute_elapsed(sess)
+    if elapsed["current_phase"] != "study":
+        return None
+    return {"session_id": sess["id"], "study_minutes": elapsed["study_seconds"] // 60,
+            "offtopic_count": study.offtopic_count(sess["id"])}
+
+
+async def _log_study_offtopic(session_id: int, scope_key: str, text: str) -> None:
+    """后台分心记录（报告/小目标升级的数据资产）：只记录，不拦内容。"""
+    try:
+        if not await study_related(scope_key, text):
+            study.record_offtopic(session_id, text)
+    except Exception:
+        pass
 
 
 async def study_related(scope_key: str, text: str) -> bool:
@@ -141,26 +170,6 @@ async def study_related(scope_key: str, text: str) -> bool:
     except Exception:
         return True
     return "不相关" not in verdict
-
-
-async def study_chat_gate(person_id: int, scope_key: str, text: str) -> str | None:
-    """返回督促话术（不陪玩、不进模型），None=正常对话。
-
-    只对本人话语、活动会话的'学习'阶段生效；休息阶段允许聊，
-    学习相关问题照常回答。分心记 offtopic 事件（督促升级+报告用）。
-    """
-    if not settings.study_enabled:
-        return None
-    sess = study.get_current_session(person_id)
-    if not sess:
-        return None
-    elapsed = study.compute_elapsed(sess)
-    if elapsed["current_phase"] != "study":
-        return None
-    if await study_related(scope_key, text):
-        return None
-    study.record_offtopic(sess["id"], text)
-    return study_nudge_text(study.offtopic_count(sess["id"]))
 
 
 async def reminder_loop():
@@ -1194,17 +1203,20 @@ async def ws_voice(websocket: WebSocket):
                 closing = False  # 第三方说"再见"不结束当前成员的对话
             await send({"type": "transcript", "text": text})
             record_turn(scope_key, "user", text)
-            # 学习模式闸门：本人学习时间聊无关的不陪玩，改简短督促（休息阶段可聊）
-            nudge = (await study_chat_gate(current["id"], scope_key, text)
-                     if current and not interjection_speaker else None)
-            if nudge:
-                result = {"reply": nudge, "drafts": []}
-            else:
-                extra = interrupted_extra(session_id) or {}
-                if interjection_speaker:
-                    extra["interjection_speaker"] = interjection_speaker
-                result = await agent.run(session_id, text, expected_revision=ident["revision"],
-                                         extra_app_state=extra or None)
+            extra = interrupted_extra(session_id) or {}
+            if interjection_speaker:
+                extra["interjection_speaker"] = interjection_speaker
+            # 学习模式：状态事实+原则指令进模型，由模型决定怎么督促（不陪玩是原则，
+            # 不是罐头话术）；判定器并行退到后台只记分心，不拦内容、不加延迟。
+            study_state = (study_mode_state(current["id"])
+                           if current and not interjection_speaker else None)
+            if study_state:
+                extra["study_mode"] = {"已学习分钟": study_state["study_minutes"],
+                                       "本次会话分心次数": study_state["offtopic_count"]}
+                extra["app_instruction"] = STUDY_MODE_PRINCIPLE
+                _spawn(_log_study_offtopic(study_state["session_id"], scope_key, text))
+            result = await agent.run(session_id, text, expected_revision=ident["revision"],
+                                     extra_app_state=extra or None)
             reply = result.get("reply", "")
             await send({"type": "reply", "text": reply, "drafts": result.get("drafts", [])})
 

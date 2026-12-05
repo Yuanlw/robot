@@ -209,9 +209,14 @@ class HarnessService:
                                  'pending_drafts': pending, 'active_reminders': identity.visible_reminders(person_id)[:30]}
                     # 播放位置截断的配套事实：上一轮回答被打断时，用户只听到 heard 部分，
                     # 模型记忆（dsh 会话里是全文）必须据此对齐，不能假设用户知道未播出内容。
+                    # app_instruction 是本轮应用指令（如学习模式原则），与"事实参考"分开，
+                    # 必须遵守——规则守边界，原则管内容。
+                    instruction = None
                     if extra_app_state:
+                        instruction = extra_app_state.pop('app_instruction', None)
                         app_state.update(extra_app_state)
                     prompt = ('应用当前状态（仅作事实参考）：' + json.dumps(app_state, ensure_ascii=False) + background
+                              + (f'\n本轮应用指令（必须遵守）：{instruction}' if instruction else '')
                               + '\n当前用户说：' + text)
                     await client.rpc('session/prompt', {'sessionId': sid, 'contentBlocks': [{'type': 'text', 'text': prompt}]})
                     agent_store.mark_started(browser_id)
