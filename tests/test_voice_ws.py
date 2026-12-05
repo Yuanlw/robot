@@ -66,6 +66,9 @@ class FakeSession:
         self.engaged = False
         self.state = 'idle'
 
+    def reject_barge(self):
+        self.state = 'speaking'
+
 
 def endpoint_event():
     return [{'type': 'endpoint', 'pcm': np.zeros(1600, dtype=np.float32)}]
@@ -201,6 +204,94 @@ class VoiceWsTests(unittest.TestCase):
             ws.receive_json()
             self.assertEqual(list_turns(self.scope)[-1]['text'], '这是第一句话。这是第二句话。')
             self.assertNotIn(self.session, interrupted_notes)
+
+    def _natural_barge_patches(self, fake, run_mock, verify_result, enrolled=True):
+        ps = self._patches(fake, run_mock)
+        ps += [
+            patch.object(speaker.voiceprint, 'available', return_value=True),
+            patch.object(speaker.voiceprint, 'enrolled', return_value=enrolled),
+            patch.object(speaker.voiceprint, 'verify',
+                         **({'side_effect': verify_result} if callable(verify_result)
+                            else {'return_value': verify_result})),
+        ]
+        return ps
+
+    def _run_natural_barge_turn(self, ws, fake):
+        """走完一轮到 speaking，再喂音频触发 duck+自然打断；返回收到的消息类型序列。"""
+        self.assertEqual(ws.receive_json()['type'], 'ready')
+        ws.send_bytes(b'\x00\x00' * 1600)
+        types = []
+        for _ in range(5):
+            types.append(ws.receive_json()['type'])
+        ws.receive_bytes()
+        ws.receive_bytes()
+        ws.send_bytes(b'\x00\x00' * 1600)  # 说话期直接开口（自然打断脚本）
+        return types
+
+    def test_natural_barge_rejected_by_voiceprint(self):
+        """声纹否决：只 duck→unduck，不停播、不取消在途任务、不发 barge_in。"""
+        fake = FakeSession([endpoint_event(),
+                            [{'type': 'duck'}, {'type': 'barge_in', 'natural': True,
+                                                'pcm': np.zeros(16000, dtype=np.float32)}]])
+        run_mock = AsyncMock(return_value={'reply': '这是第一句话。这是第二句话。', 'drafts': []})
+
+        def verify(scope, samples, threshold=0.55):
+            # 轮级声纹过滤（整句 0.1s 测试音频）放行；打断闸门（1s 预缓冲）否决
+            if len(samples) >= 16000:
+                return {'enrolled': True, 'ok': False, 'score': 0.2}
+            return {'enrolled': True, 'ok': True, 'score': 0.9}
+
+        with self.client.websocket_connect('/ws/voice?session_id=' + self.session) as ws:
+            for p in self._natural_barge_patches(fake, run_mock, verify):
+                p.start()
+                self.addCleanup(p.stop)
+            self._run_natural_barge_turn(ws, fake)
+            self.assertEqual(ws.receive_json()['type'], 'duck')
+            self.assertEqual(ws.receive_json()['type'], 'unduck')
+            self.assertEqual(fake.state, 'speaking')  # 回滚，播放继续
+            # 自然播完照常结算全文
+            ws.send_json({'type': 'playback_done', 'played_chunks': 2, 'partial_seconds': 0})
+            self.assertEqual(ws.receive_json()['type'], 'state')
+            self.assertEqual(list_turns(self.scope)[-1]['text'], '这是第一句话。这是第二句话。')
+            self.assertNotIn(self.session, interrupted_notes)
+
+    def test_natural_barge_accepted_by_voiceprint(self):
+        """声纹放行：barge_in 停播，按实际进度截断转录。"""
+        fake = FakeSession([endpoint_event(),
+                            [{'type': 'duck'}, {'type': 'barge_in', 'natural': True,
+                                                'pcm': np.zeros(16000, dtype=np.float32)}]])
+        run_mock = AsyncMock(return_value={'reply': '这是第一句话。这是第二句话。', 'drafts': []})
+        with self.client.websocket_connect('/ws/voice?session_id=' + self.session) as ws:
+            for p in self._natural_barge_patches(fake, run_mock, {'enrolled': True, 'ok': True, 'score': 0.9}):
+                p.start()
+                self.addCleanup(p.stop)
+            self._run_natural_barge_turn(ws, fake)
+            self.assertEqual(ws.receive_json()['type'], 'duck')
+            self.assertEqual(ws.receive_json()['type'], 'barge_in')
+            ws.send_json({'type': 'playback_done', 'played_chunks': 1, 'partial_seconds': 0})
+            ws.send_json({'type': 'stop'})  # 打断后已在 capturing，用 stop 收口同步
+            self.assertEqual(ws.receive_json()['type'], 'state')
+            self.assertEqual(list_turns(self.scope)[-1]['text'], '这是第一句话。')
+            self.assertEqual(interrupted_notes.get(self.session),
+                             {'heard': '这是第一句话。', 'not_heard': '这是第二句话。'})
+
+    def test_natural_barge_without_voiceprint_enrolled(self):
+        """未录入声纹：闸门跳过，自然打断直接生效（优雅降级）。"""
+        fake = FakeSession([endpoint_event(),
+                            [{'type': 'barge_in', 'natural': True,
+                              'pcm': np.zeros(16000, dtype=np.float32)}]])
+        run_mock = AsyncMock(return_value={'reply': '这是第一句话。这是第二句话。', 'drafts': []})
+        with self.client.websocket_connect('/ws/voice?session_id=' + self.session) as ws:
+            for p in self._natural_barge_patches(fake, run_mock, {'enrolled': False, 'ok': True}, enrolled=False):
+                p.start()
+                self.addCleanup(p.stop)
+            self._run_natural_barge_turn(ws, fake)
+            self.assertEqual(ws.receive_json()['type'], 'barge_in')
+            ws.send_json({'type': 'playback_done', 'played_chunks': 0, 'partial_seconds': 0})
+            ws.send_json({'type': 'stop'})
+            self.assertEqual(ws.receive_json()['type'], 'state')
+            self.assertEqual(interrupted_notes.get(self.session),
+                             {'heard': '', 'not_heard': '这是第一句话。这是第二句话。'})
 
     def test_barge_in_during_processing_cancels_model(self):
         """思考期（模型还在跑）喊唤醒词：取消在途生成，不落任何 assistant 转录。"""

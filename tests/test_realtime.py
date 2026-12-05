@@ -57,7 +57,8 @@ class RealtimeEngineTests(unittest.TestCase):
         sess = realtime.VoiceSession(_test_spotter(), _test_vad(), wake_label="文森特卡索")
         s = _readwav(KWS / "test_wavs" / "3.wav")
         s = np.concatenate([s, np.zeros(int(1.5 * 16000), dtype=np.float32)])
-        events = self._feed(sess, s)
+        # 3.wav 中段有停顿：喂到首个 endpoint 即停（其后继续说话会合法触发自然打断）
+        events = self._feed_until(sess, s, "endpoint")
         types = [e["type"] for e in events]
         self.assertIn("wake", types)
         self.assertIn("endpoint", types)
@@ -78,7 +79,7 @@ class RealtimeEngineTests(unittest.TestCase):
         sess.set_state("processing")
         s = _readwav(KWS / "test_wavs" / "3.wav")
         s = np.concatenate([s, np.zeros(int(1.5 * 16000), dtype=np.float32)])
-        events = self._feed(sess, s)
+        events = self._feed_until(sess, s, "endpoint")
         types = [e["type"] for e in events]
         self.assertIn("barge_in", types)
         self.assertNotIn("wake", types)
@@ -104,6 +105,71 @@ class RealtimeEngineTests(unittest.TestCase):
         sess.set_state("speaking")
         events = self._feed(sess, np.zeros(int(1 * 16000), dtype=np.float32))
         self.assertEqual(events, [])
+        self.assertEqual(sess.state, "speaking")
+
+    def _feed_until(self, sess, samples, want):
+        events = []
+        for i in range(0, len(samples), 1600):
+            events.extend(sess.accept(samples[i:i + 1600]))
+            if any(e["type"] == want for e in events):
+                return events
+        return events
+
+    def test_natural_barge_during_speaking(self):
+        # 自然打断：不喊唤醒词，直接持续说话 → 先 duck（压低音量）再 barge_in(natural)
+        sess = realtime.VoiceSession(_test_spotter(), _test_vad(), wake_label="文森特卡索")
+        sess.set_state("speaking")
+        s = _readwav(KWS / "test_wavs" / "0.wav")  # 纯语音，无唤醒词
+        events = self._feed(sess, np.concatenate([s, np.zeros(int(1.5 * 16000), dtype=np.float32)]))
+        types = [e["type"] for e in events]
+        self.assertIn("duck", types)
+        self.assertIn("barge_in", types)
+        self.assertNotIn("wake", types)
+        self.assertLess(types.index("duck"), types.index("barge_in"))
+        barge = next(e for e in events if e["type"] == "barge_in")
+        self.assertTrue(barge.get("natural"))
+        self.assertGreater(len(barge["pcm"]), 0)
+
+    def test_backchannel_does_not_barge(self):
+        # 短附和（~0.5s 语音）：只 duck→unduck，不停播、不打断
+        sess = realtime.VoiceSession(_test_spotter(), _test_vad(), wake_label="文森特卡索")
+        sess.set_state("speaking")
+        s = _readwav(KWS / "test_wavs" / "0.wav")
+        onset = next((i for i in range(0, len(s) - 1600, 800)
+                      if np.abs(s[i:i + 1600]).mean() > 0.02), 0)
+        blip = s[onset:onset + int(0.5 * 16000)]
+        events = self._feed(sess, np.concatenate([blip, np.zeros(int(1.5 * 16000), dtype=np.float32)]))
+        types = [e["type"] for e in events]
+        self.assertNotIn("barge_in", types)
+        self.assertEqual(sess.state, "speaking")
+        self.assertIn("duck", types)
+        self.assertIn("unduck", types)
+        self.assertLess(types.index("duck"), types.index("unduck"))
+
+    def test_natural_barge_during_processing(self):
+        # 思考/合成期直接持续说话也能打断（无播放，不产生 duck）
+        sess = realtime.VoiceSession(_test_spotter(), _test_vad(), wake_label="文森特卡索")
+        sess.set_state("processing")
+        s = _readwav(KWS / "test_wavs" / "0.wav")
+        events = self._feed(sess, np.concatenate([s, np.zeros(int(1.5 * 16000), dtype=np.float32)]))
+        types = [e["type"] for e in events]
+        self.assertIn("barge_in", types)
+        self.assertNotIn("duck", types)
+        self.assertTrue(next(e for e in events if e["type"] == "barge_in").get("natural"))
+
+    def test_reject_barge_rolls_back_and_cooldown(self):
+        # 声纹否决：回滚到 speaking；冷却期内再持续说话也不 duck/不打断（防回声振荡）
+        sess = realtime.VoiceSession(_test_spotter(), _test_vad(), wake_label="文森特卡索")
+        sess.set_state("speaking")
+        s = _readwav(KWS / "test_wavs" / "0.wav")
+        self._feed_until(sess, s, "barge_in")
+        self.assertEqual(sess.state, "capturing")
+        sess.reject_barge()
+        self.assertEqual(sess.state, "speaking")
+        events = self._feed(sess, np.concatenate([s, np.zeros(int(1.0 * 16000), dtype=np.float32)]))
+        types = [e["type"] for e in events]
+        self.assertNotIn("duck", types)
+        self.assertNotIn("barge_in", types)
         self.assertEqual(sess.state, "speaking")
 
     def test_back_to_listening_resets(self):

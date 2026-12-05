@@ -44,10 +44,12 @@ function makeEnv(opts = {}) {
   globalThis.voiceChunksTotal = 0;
   globalThis.voicePlayed = 0;
   globalThis.voiceAcceptAudio = false;
+  globalThis.voiceDucked = false;
+  globalThis.DUCK_VOLUME = 0.25;
   globalThis.URL.createObjectURL = () => 'blob:x';
   globalThis.URL.revokeObjectURL = () => {};
   globalThis.Audio = class {
-    constructor() { this.onended = null; this.currentTime = 0; this.paused = false; audios.push(this); }
+    constructor() { this.onended = null; this.currentTime = 0; this.paused = false; this.volume = 1; audios.push(this); }
     play() { return opts.blockPlay ? Promise.reject(new Error('blocked')) : Promise.resolve(); }
     pause() { this.paused = true; }
   };
@@ -121,7 +123,21 @@ const tick = () => new Promise(r => setImmediate(r));
   check('退出后按钮文案复位', env.calls.btnText.some(t => t.includes('开启纯语音对话')), JSON.stringify(env.calls.btnText));
   check('退出后状态归 idle', env.calls.state.includes('idle'), JSON.stringify(env.calls.state));
 }
-// 7) 长对话参与态：免唤醒提示 + 退出提示
+// 7) duck/unduck：有人开口立刻压低音量，恢复时回到 1；duck 期间新句也压低
+{
+  const env = makeEnv();
+  env.handleVoiceMsg({ type: 'reply_audio', chunks: 2 });
+  env.playVoiceAudio({}); env.playVoiceAudio({});
+  env.handleVoiceMsg({ type: 'duck' });
+  check('duck 压低当前音量', env.audios[0].volume === 0.25, 'volume=' + env.audios[0].volume);
+  env.audios[0].onended();
+  check('duck 期间新句也压低', env.audios[1].volume === 0.25, 'volume=' + env.audios[1].volume);
+  env.handleVoiceMsg({ type: 'unduck' });
+  check('unduck 恢复音量', env.audios[1].volume === 1, 'volume=' + env.audios[1].volume);
+  env.handleVoiceMsg({ type: 'barge_in' });
+  check('打断后 duck 复位', globalThis.voiceDucked === false, 'voiceDucked=' + globalThis.voiceDucked);
+}
+// 8) 长对话参与态：免唤醒提示 + 退出提示
 {
   const env = makeEnv();
   env.handleVoiceMsg({ type: 'state', state: 'engaged_listening', engaged: true });

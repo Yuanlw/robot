@@ -1151,9 +1151,24 @@ async def ws_voice(websocket: WebSocket):
                 for event in vs.accept(pcm):
                     if event["type"] == "wake":
                         await send({"type": "wake"})
+                    elif event["type"] == "duck":
+                        await send({"type": "duck"})
+                    elif event["type"] == "unduck":
+                        await send({"type": "unduck"})
                     elif event["type"] == "barge_in":
-                        # 说话/思考/合成期间喊唤醒词 → 打断：取消在途任务（模型生成、
-                        # 合成线程的结果不再发送），通知前端立即停播并上报播放进度
+                        # 自然打断（不喊唤醒词直接开口）先过声纹闸门：非本人/残余回声/
+                        # 电视声 → 否决回滚+冷却，只恢复音量，不停播、不取消在途任务。
+                        # 喊唤醒词是显式意图，免闸门（原行为不变）。
+                        if event.get("natural") and voiceprint.available():
+                            scope = identity.current(session_id)["scope_key"]
+                            if voiceprint.enrolled(scope):
+                                chk = await asyncio.to_thread(voiceprint.verify, scope, event["pcm"])
+                                if chk.get("enrolled") and not chk.get("ok"):
+                                    vs.reject_barge()
+                                    await send({"type": "unduck"})
+                                    continue
+                        # 取消在途任务（模型生成、合成线程的结果不再发送），
+                        # 通知前端立即停播并上报播放进度
                         if proc_task and not proc_task.done():
                             proc_task.cancel()
                         await send({"type": "barge_in"})

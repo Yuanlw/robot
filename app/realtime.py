@@ -3,8 +3,10 @@
 设计（全双工打断，免按钮）：
 - listening：麦克风常开，音频喂 KWS 等唤醒词"阿伴阿伴"；
 - capturing：听到唤醒词后收录这句（含唤醒前 ~1s 预缓冲），VAD 检测说完（静音）→ endpoint；
-- speaking：播放回答期间仍听唤醒词——用户喊"阿伴阿伴"即 barge_in 打断，转 capturing；
-  回声由浏览器 AEC 消除（机器人回答 rarely 含唤醒词，自唤醒风险低）；
+- speaking：播放回答期间双路监听——① 喊"阿伴阿伴"立即 barge_in（显式意图，免判定）；
+  ② 自然打断：直接开口 → duck（压低音量）→ 持续说话满判定窗 → barge_in(natural)，
+  处理层过声纹闸门（非本人/回声 → reject_barge 回滚+冷却）；附和短音只 duck 不停播；
+  回声由浏览器 AEC 消除，残余回声靠声纹闸门+冷却兜底；
 - processing：识别/思考/合成中仍听唤醒词——最长的等待段（STT+模型+TTS 可达
   十几秒）也必须能被"阿伴阿伴"打断（barge_in），处理层负责取消在途任务；
   非唤醒音频照常忽略，不做 VAD 收录。
@@ -17,7 +19,7 @@ sherpa-onnx 或模型缺失时 available()=False，功能整体优雅降级（�
 """
 import threading
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -33,6 +35,14 @@ MIN_UTTERANCE_SECONDS = 0.6  # 短于此的段视为仅唤醒词/噪声，丢弃
 VAD_MIN_SILENCE = 0.5        # 说完判定：静音超过此时长 → 断句
 ENGAGE_SILENCE_TIMEOUT = 30.0  # 参与态持续沉默超此秒数 → 退出对话（回到需唤醒）
 CLOSE_PHRASES = ("再见", "就这样", "先这样", "不聊了", "拜拜", "结束对话")
+
+# 自然打断（不用喊唤醒词，像真人一样直接开口即可打断）：
+# 开口 → 立刻压低音量（ducking，"我听到你了"的即时反馈）→ 持续说话超过判定窗
+# 才认定真插话（"嗯嗯/对"这类附和通常不到半秒，不会误停）→ 声纹闸门验本人。
+BARGE_DUCK_SECONDS = 0.15      # 连续检测到语音超过此时长 → duck 事件
+BARGE_CONFIRM_SECONDS = 1.0    # 连续语音超过此时长 → 认定真插话；与声纹最短音频(1s)对齐，
+                               # 短于声纹门槛会"保守放行"，闸门就失去意义
+BARGE_COOLDOWN_SECONDS = 3.0   # 声纹否决后的冷却：防回声/电视声反复 duck→否决 振荡
 
 
 def model_dir() -> Path:
@@ -108,7 +118,8 @@ class VoiceSession:
     状态：idle（未参与，等唤醒词）/ engaged_listening（已参与，VAD 免唤醒听）/
     capturing（唤醒或打断后收录）/ processing / speaking。
     engaged 标志贯穿多轮：唤醒建立 → 每轮答完续期 → 持续沉默/明确收尾才退出。
-    事件：wake / barge_in / endpoint / disengaged。
+    事件：wake / barge_in（natural=True 为自然打断，需过声纹闸门）/ duck / unduck /
+    endpoint / disengaged。
     """
     def __init__(self, spotter, vad, wake_label: str = WAKE_LABEL):
         self._spotter = spotter
@@ -121,18 +132,28 @@ class VoiceSession:
         self._prebuffer = deque(maxlen=int(PREBUFFER_SECONDS * SAMPLE_RATE))
         self._capture: list[np.ndarray] = []
         self._captured_samples = 0
+        self._barge_speech = 0            # 连续检测到的语音采样数（自然打断判定窗）
+        self._ducked = False
+        self._barge_cooldown_until = None  # 声纹否决后的冷却截止
+        self._pre_barge_state = None       # 自然打断被否决时回滚到此状态
+
+    def _reset_barge(self):
+        self._barge_speech = 0
+        self._ducked = False
 
     def _reset_idle(self):
         self._stream = self._spotter.create_stream()
         self._prebuffer.clear()
         self._capture = []
         self._captured_samples = 0
+        self._reset_barge()
         self.state = "idle"
 
     def _reset_engaged_listening(self):
         self._vad.reset()
         self._capture = []
         self._captured_samples = 0
+        self._reset_barge()
         self._last_activity = datetime.now().astimezone()
         self.state = "engaged_listening"
 
@@ -184,26 +205,71 @@ class VoiceSession:
                 import sys
                 print(f"[kwsdbg] result={result!r} want={self._wake_label!r}", file=sys.stderr, flush=True)
             if result and self._wake_label in result:
-                self._capture = [np.array(self._prebuffer, dtype=np.float32)]
-                self._captured_samples = len(self._prebuffer)
-                self._vad.reset()
-                self.engaged = True
-                self._last_activity = datetime.now().astimezone()
-                self.state = "capturing"
-                events.append({"type": wake_type})
+                self._start_capture(events, wake_type)
                 return
+
+    def _start_capture(self, events: list, wake_type: str, natural: bool = False) -> None:
+        """唤醒/真插话 → 收录这句（含唤醒前 ~1s 预缓冲）。"""
+        self._pre_barge_state = self.state
+        self._capture = [np.array(self._prebuffer, dtype=np.float32)]
+        self._captured_samples = len(self._prebuffer)
+        self._vad.reset()
+        self.engaged = True
+        self._last_activity = datetime.now().astimezone()
+        self.state = "capturing"
+        self._reset_barge()
+        event = {"type": wake_type}
+        if natural:
+            event["natural"] = True
+            event["pcm"] = self._capture[0]  # 供处理层过声纹闸门
+        events.append(event)
+
+    def _feed_barge_vad(self, samples: np.ndarray, events: list) -> None:
+        """自然打断判定：开口即 duck，持续说话满判定窗才 barge_in；短附和只 duck 不停播。
+
+        冷却期内（声纹刚否决过）不做判定，防回声/环境声反复触发 duck→否决 振荡。
+        """
+        self._vad.accept_waveform(samples)
+        now = datetime.now().astimezone()
+        in_cooldown = self._barge_cooldown_until is not None and now < self._barge_cooldown_until
+        if self._vad.is_speech_detected() and not in_cooldown:
+            self._barge_speech += len(samples)
+            if self.state == "speaking" and not self._ducked and \
+                    self._barge_speech >= int(BARGE_DUCK_SECONDS * SAMPLE_RATE):
+                self._ducked = True
+                events.append({"type": "duck"})
+            if self._barge_speech >= int(BARGE_CONFIRM_SECONDS * SAMPLE_RATE):
+                self._start_capture(events, "barge_in", natural=True)
+        else:
+            if self._ducked:
+                self._ducked = False
+                events.append({"type": "unduck"})
+            self._barge_speech = 0
+        # 说话期间的 VAD 段只用于判定，不作为 utterance 收录
+        while not self._vad.empty():
+            self._vad.front
+            self._vad.pop()
+
+    def reject_barge(self) -> None:
+        """声纹否决自然打断：回滚到打断前状态，丢弃收录，进入冷却。"""
+        self._capture = []
+        self._captured_samples = 0
+        self._vad.reset()
+        self._reset_barge()
+        self._barge_cooldown_until = datetime.now().astimezone() + timedelta(seconds=BARGE_COOLDOWN_SECONDS)
+        self.state = self._pre_barge_state or "speaking"
 
     def accept(self, samples: np.ndarray) -> list[dict]:
         samples = np.asarray(samples, dtype=np.float32)
         events: list[dict] = []
-        if self.state == "processing":
+        if self.state in ("processing", "speaking"):
             self._feed_kws(samples, events, "barge_in")
+            if self.state == "capturing":  # 唤醒词已命中，直接收录
+                return events
+            self._feed_barge_vad(samples, events)
             return events
         if self.state == "idle":
             self._feed_kws(samples, events, "wake")
-            return events
-        if self.state == "speaking":
-            self._feed_kws(samples, events, "barge_in")
             return events
         if self.state == "engaged_listening":
             now = datetime.now().astimezone()
