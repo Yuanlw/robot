@@ -547,6 +547,7 @@ function handleVoiceMsg(d){
   }
   else if(d.type==='transcript')addMsg(d.text,'user');
   else if(d.type==='reply'){if(d.text){addMsg(d.text,'bot');lastReply=d.text}if(d.drafts&&d.drafts.length)d.drafts.forEach(dr=>confirmation({...dr,draft_id:dr.id}))}
+  else if(d.type==='ignored')$('voiceModeStatus').textContent=d.reason==='off_topic'?('听到'+(d.speaker||'家人')+'的插话，与当前话题无关，先不回应'):'不是已录入家人的声音，先不回应';
   else if(d.type==='error')$('voiceModeStatus').textContent=d.message;
 }
 function ding(){

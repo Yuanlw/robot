@@ -98,6 +98,31 @@ class SpeakerService:
         with connection() as c:
             c.execute("DELETE FROM voiceprints WHERE scope_key=?", (scope_key,))
 
+    def identify(self, samples, threshold: float = VERIFY_THRESHOLD) -> dict | None:
+        """本地声纹辨认：说话的是哪位已录入家人（跟所有已录声纹比对取最高分）。
+
+        用于"家人都可以插话"闸门：认出家人 → 接收并标注是谁；
+        非家人/音频太短/无人录入 → None（调用方决定是否按旧逻辑过滤）。
+        纯本机计算，音频不出本机。
+        """
+        emb = self.embed(samples)
+        if not emb:
+            return None
+        with connection() as c:
+            best = None
+            for row in c.execute("SELECT scope_key, embedding FROM voiceprints").fetchall():
+                if not row["scope_key"].startswith("person:"):
+                    continue
+                score = self._cos(emb, json.loads(row["embedding"]))
+                if best is None or score > best[0]:
+                    best = (score, row["scope_key"])
+            if best is None or best[0] < threshold:
+                return None
+            person_id = int(best[1].split(":", 1)[1])
+            person = c.execute("SELECT name FROM people WHERE id=?", (person_id,)).fetchone()
+        return {"person_id": person_id, "name": person["name"] if person else None,
+                "score": round(best[0], 3)}
+
     def verify(self, scope_key: str, samples, threshold: float = VERIFY_THRESHOLD) -> dict:
         """返回 {enrolled, ok, score}。未录入时 enrolled=False、ok=True（放行）。"""
         with connection() as c:

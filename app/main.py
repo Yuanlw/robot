@@ -82,6 +82,29 @@ def heard_text(turn: dict | None, played_chunks, partial_seconds) -> str:
     return heard
 
 
+# 家人插话的话题闸门：只有"第三方家人插话"才触发一次轻量判定（当前成员本人说话不判，
+# 本人随时可以换话题）。判定失败/超时/未配置时保守接收——无视家人比答非所问更伤信任。
+INTERJECTION_JUDGE_SECONDS = 8.0
+
+
+async def interjection_relevant(scope_key: str, text: str) -> bool:
+    if not llm.enabled:
+        return True
+    turns = list_turns(scope_key, 6)
+    context = "\n".join(f"{'用户' if t['role'] == 'user' else '机器人'}: {t['text']}" for t in turns) or "（此前没有对话）"
+    messages = [
+        {"role": "system", "content": "你是家庭机器人的话题相关性判定器。判断家人的插话与正在进行的讨论是否相关：同一话题、补充、纠正、追问、直接相关的安排都算相关；完全不相干的闲聊、对别人说的话算不相关。只回答两个字：相关 或 不相关。"},
+        {"role": "user", "content": f"正在进行的讨论：\n{context}\n\n家人插话：{text}\n\n相关还是不相关？"},
+    ]
+    try:
+        verdict = await asyncio.wait_for(
+            asyncio.to_thread(lambda: "".join(llm.stream_messages(messages))),
+            timeout=INTERJECTION_JUDGE_SECONDS)
+    except Exception:
+        return True  # fail-open：判定不可用时接收插话
+    return "不相关" not in verdict
+
+
 async def reminder_loop():
     last_suppressed: dict = {}
     while True:
@@ -1079,27 +1102,41 @@ async def ws_voice(websocket: WebSocket):
             if turn_state is not None:
                 finalize_turn({})  # 上一轮进度回执没到就被新一轮顶掉：保守按未听到结算
             await send({"type": "state", "state": "thinking"})
-            # 声纹过滤：只回应已录入成员本人的声音，他人/音乐直接忽略（不调 STT/模型）
+            # 声纹辨认（本地）：认出是哪位已录入家人。家人都可以插话（标注是谁）；
+            # 非家人在送云端识别之前过滤（隐私边界不变：陌生人音频不上云）。
+            speaker_info = None
             if voiceprint.available():
-                scope = identity.current(session_id)["scope_key"]
-                if voiceprint.enrolled(scope):
-                    chk = await asyncio.to_thread(voiceprint.verify, scope, pcm)
-                    if chk.get("enrolled") and not chk.get("ok"):
-                        await send({"type": "ignored", "reason": "not_me", "score": chk.get("score")})
-                        await back_to_listening()
-                        return
+                speaker_info = await asyncio.to_thread(voiceprint.identify, pcm)
+                if speaker_info is None and voiceprint.enrolled(identity.current(session_id)["scope_key"]):
+                    await send({"type": "ignored", "reason": "not_me"})
+                    await back_to_listening()
+                    return
             pcm16 = (np.clip(pcm, -1, 1) * 32767).astype(np.int16).tobytes()
             text = (await asyncio.to_thread(bailian.stt_transcribe, pcm16, 16000) or "").strip()
             if not text:
                 await back_to_listening()
                 return
-            await send({"type": "transcript", "text": text})
-            scope_key = identity.current(session_id)["scope_key"]
-            record_turn(scope_key, "user", text)
+            ident = identity.current(session_id)
+            scope_key = ident["scope_key"]
+            current = ident["person"]
+            extra = interrupted_extra(session_id) or {}
             closing = any(p in text for p in realtime.CLOSE_PHRASES)
-            rev = identity.current(session_id)["revision"]
-            result = await agent.run(session_id, text, expected_revision=rev,
-                                     extra_app_state=interrupted_extra(session_id))
+            if speaker_info and current and speaker_info["person_id"] != current["id"]:
+                # 第三方家人插话：话题闸门——与当前讨论相关才加入，不相关不回应
+                if not await interjection_relevant(scope_key, text):
+                    record_event("interjection_ignored", {"speaker": speaker_info["name"], "text": text[:60]})
+                    await send({"type": "ignored", "reason": "off_topic", "speaker": speaker_info["name"]})
+                    await back_to_listening()
+                    return
+                # 标注说话人：转录/模型上下文都写明是谁插话；带标注的文本不会命中
+                # explicit_confirmation 整句集合——家人插话不能替当前成员确认提醒。
+                text = f"{speaker_info['name']}（插话）：{text}"
+                extra["interjection_speaker"] = speaker_info["name"]
+                closing = False  # 第三方说"再见"不结束当前成员的对话
+            await send({"type": "transcript", "text": text})
+            record_turn(scope_key, "user", text)
+            result = await agent.run(session_id, text, expected_revision=ident["revision"],
+                                     extra_app_state=extra or None)
             reply = result.get("reply", "")
             await send({"type": "reply", "text": reply, "drafts": result.get("drafts", [])})
 
@@ -1156,17 +1193,16 @@ async def ws_voice(websocket: WebSocket):
                     elif event["type"] == "unduck":
                         await send({"type": "unduck"})
                     elif event["type"] == "barge_in":
-                        # 自然打断（不喊唤醒词直接开口）先过声纹闸门：非本人/残余回声/
-                        # 电视声 → 否决回滚+冷却，只恢复音量，不停播、不取消在途任务。
+                        # 自然打断（不喊唤醒词直接开口）先过声纹闸门：任何已录入家人
+                        # 都可打断（插话是否相关由识别后的话题闸门把关）；非家人/残余
+                        # 回声/电视声 → 否决回滚+冷却，只恢复音量，不停播、不取消在途任务。
                         # 喊唤醒词是显式意图，免闸门（原行为不变）。
                         if event.get("natural") and voiceprint.available():
-                            scope = identity.current(session_id)["scope_key"]
-                            if voiceprint.enrolled(scope):
-                                chk = await asyncio.to_thread(voiceprint.verify, scope, event["pcm"])
-                                if chk.get("enrolled") and not chk.get("ok"):
-                                    vs.reject_barge()
-                                    await send({"type": "unduck"})
-                                    continue
+                            who = await asyncio.to_thread(voiceprint.identify, event["pcm"])
+                            if who is None and voiceprint.enrolled(identity.current(session_id)["scope_key"]):
+                                vs.reject_barge()
+                                await send({"type": "unduck"})
+                                continue
                         # 取消在途任务（模型生成、合成线程的结果不再发送），
                         # 通知前端立即停播并上报播放进度
                         if proc_task and not proc_task.done():

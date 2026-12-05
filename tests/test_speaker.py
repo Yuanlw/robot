@@ -55,6 +55,29 @@ class VoiceprintTests(unittest.TestCase):
         speaker.voiceprint.delete("me")
         self.assertFalse(speaker.voiceprint.enrolled("me"))
 
+    def test_identify_which_family_member(self):
+        # 家人插话闸门：跟所有已录声纹比对，认出是哪位家人（0.wav/3.wav 为不同说话人）
+        from app import db
+        db.init_db()
+        with db.connection() as c:
+            c.execute("INSERT INTO people(name,created_at) VALUES('爸爸',?)", (speaker.now_iso(),))
+            c.execute("INSERT INTO people(name,created_at) VALUES('妈妈',?)", (speaker.now_iso(),))
+        a = _rd(KWS / "test_wavs" / "0.wav")
+        b = _rd(KWS / "test_wavs" / "3.wav")
+        speaker.voiceprint.enroll("person:1", a)
+        speaker.voiceprint.enroll("person:2", b)
+        ra = speaker.voiceprint.identify(a)
+        self.assertEqual(ra["person_id"], 1)
+        self.assertEqual(ra["name"], "爸爸")
+        rb = speaker.voiceprint.identify(b)
+        self.assertEqual(rb["person_id"], 2)
+        self.assertEqual(rb["name"], "妈妈")
+        # 音频太短 / 无人录入 → None
+        self.assertIsNone(speaker.voiceprint.identify(np.zeros(1000, dtype=np.float32)))
+        speaker.voiceprint.delete("person:1")
+        speaker.voiceprint.delete("person:2")
+        self.assertIsNone(speaker.voiceprint.identify(a))
+
 
 if __name__ == '__main__':
     unittest.main()

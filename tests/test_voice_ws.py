@@ -19,9 +19,10 @@ _test_data = tempfile.TemporaryDirectory(prefix='robot-ws-tests-')
 os.environ.setdefault('ROBOT_DATA_DIR', _test_data.name)
 os.environ.setdefault('ROBOT_LLM_API_KEY', '')
 from fastapi.testclient import TestClient
-from app.main import app, agent, voice, heard_text, interrupted_notes
+from app.main import app, agent, voice, llm, heard_text, interrupted_notes, interjection_relevant
 from app import agent_store, bailian, identity, realtime, speaker
 from app.db import init_db, list_turns
+from app.harness import explicit_confirmation
 from app.voice import split_sentences
 
 
@@ -205,14 +206,14 @@ class VoiceWsTests(unittest.TestCase):
             self.assertEqual(list_turns(self.scope)[-1]['text'], '这是第一句话。这是第二句话。')
             self.assertNotIn(self.session, interrupted_notes)
 
-    def _natural_barge_patches(self, fake, run_mock, verify_result, enrolled=True):
+    def _natural_barge_patches(self, fake, run_mock, identify_result, enrolled=True):
         ps = self._patches(fake, run_mock)
         ps += [
             patch.object(speaker.voiceprint, 'available', return_value=True),
             patch.object(speaker.voiceprint, 'enrolled', return_value=enrolled),
-            patch.object(speaker.voiceprint, 'verify',
-                         **({'side_effect': verify_result} if callable(verify_result)
-                            else {'return_value': verify_result})),
+            patch.object(speaker.voiceprint, 'identify',
+                         **({'side_effect': identify_result} if callable(identify_result)
+                            else {'return_value': identify_result})),
         ]
         return ps
 
@@ -235,14 +236,14 @@ class VoiceWsTests(unittest.TestCase):
                                                 'pcm': np.zeros(16000, dtype=np.float32)}]])
         run_mock = AsyncMock(return_value={'reply': '这是第一句话。这是第二句话。', 'drafts': []})
 
-        def verify(scope, samples, threshold=0.55):
-            # 轮级声纹过滤（整句 0.1s 测试音频）放行；打断闸门（1s 预缓冲）否决
+        def identify(samples, threshold=0.55):
+            # 轮级声纹辨认（0.1s 测试音频）认出家人放行；打断闸门（1s 预缓冲）否决
             if len(samples) >= 16000:
-                return {'enrolled': True, 'ok': False, 'score': 0.2}
-            return {'enrolled': True, 'ok': True, 'score': 0.9}
+                return None
+            return {'person_id': 1, 'name': '爸爸', 'score': 0.9}
 
         with self.client.websocket_connect('/ws/voice?session_id=' + self.session) as ws:
-            for p in self._natural_barge_patches(fake, run_mock, verify):
+            for p in self._natural_barge_patches(fake, run_mock, identify):
                 p.start()
                 self.addCleanup(p.stop)
             self._run_natural_barge_turn(ws, fake)
@@ -262,7 +263,7 @@ class VoiceWsTests(unittest.TestCase):
                                                 'pcm': np.zeros(16000, dtype=np.float32)}]])
         run_mock = AsyncMock(return_value={'reply': '这是第一句话。这是第二句话。', 'drafts': []})
         with self.client.websocket_connect('/ws/voice?session_id=' + self.session) as ws:
-            for p in self._natural_barge_patches(fake, run_mock, {'enrolled': True, 'ok': True, 'score': 0.9}):
+            for p in self._natural_barge_patches(fake, run_mock, {'person_id': 1, 'name': '爸爸', 'score': 0.9}):
                 p.start()
                 self.addCleanup(p.stop)
             self._run_natural_barge_turn(ws, fake)
@@ -282,7 +283,7 @@ class VoiceWsTests(unittest.TestCase):
                               'pcm': np.zeros(16000, dtype=np.float32)}]])
         run_mock = AsyncMock(return_value={'reply': '这是第一句话。这是第二句话。', 'drafts': []})
         with self.client.websocket_connect('/ws/voice?session_id=' + self.session) as ws:
-            for p in self._natural_barge_patches(fake, run_mock, {'enrolled': False, 'ok': True}, enrolled=False):
+            for p in self._natural_barge_patches(fake, run_mock, None, enrolled=False):
                 p.start()
                 self.addCleanup(p.stop)
             self._run_natural_barge_turn(ws, fake)
@@ -292,6 +293,125 @@ class VoiceWsTests(unittest.TestCase):
             self.assertEqual(ws.receive_json()['type'], 'state')
             self.assertEqual(interrupted_notes.get(self.session),
                              {'heard': '', 'not_heard': '这是第一句话。这是第二句话。'})
+
+    def _bind_person(self, name):
+        from app.db import connection
+        with connection() as c:
+            c.execute("INSERT INTO people(name,created_at) VALUES(?,?)", (name, '2026-01-01T00:00:00+08:00'))
+            pid = c.execute("SELECT id FROM people WHERE name=?", (name,)).fetchone()['id']
+        identity.select(self.session, pid, 'manual')
+        return pid
+
+    def _interjection_patches(self, fake, run_mock, identify_result, verdict=None, stt='先写完作业再玩'):
+        ps = self._patches(fake, run_mock)
+        ps += [
+            patch.object(speaker.voiceprint, 'available', return_value=True),
+            patch.object(speaker.voiceprint, 'enrolled', return_value=True),
+            patch.object(speaker.voiceprint, 'identify', return_value=identify_result),
+            patch.object(bailian, 'stt_transcribe', return_value=stt),
+        ]
+        if verdict is not None:
+            ps += [patch.object(llm, '_client', object()),  # enabled=True，走真实判定路径
+                   patch.object(llm, 'stream_messages', return_value=iter([verdict]))]
+        return ps
+
+    def test_family_interjection_same_topic_joins(self):
+        """家人插话+话题相关：加入当前对话，转录/模型上下文标注是谁说的。"""
+        pid = self._bind_person('爸爸-' + self._testMethodName)
+        fake = FakeSession([endpoint_event()])
+        run_mock = AsyncMock(return_value={'reply': '好的。', 'drafts': []})
+        mom = {'person_id': pid + 100, 'name': '妈妈', 'score': 0.9}
+        with self.client.websocket_connect('/ws/voice?session_id=' + self.session) as ws:
+            for p in self._interjection_patches(fake, run_mock, mom, verdict='相关'):
+                p.start()
+                self.addCleanup(p.stop)
+            ws.receive_json()  # ready
+            ws.send_bytes(b'\x00\x00' * 1600)
+            ws.receive_json()  # thinking
+            transcript = ws.receive_json()
+            self.assertEqual(transcript['text'], '妈妈（插话）：先写完作业再玩')
+            ws.receive_json()  # reply
+            ws.receive_json()  # reply_audio
+            ws.receive_json()  # speaking
+            ws.receive_bytes()
+            ws.send_json({'type': 'playback_done', 'played_chunks': 1, 'partial_seconds': 0})
+            ws.receive_json()
+            self.assertEqual(run_mock.call_args.args[1], '妈妈（插话）：先写完作业再玩')
+            self.assertEqual(run_mock.call_args.kwargs.get('extra_app_state'), {'interjection_speaker': '妈妈'})
+            scope = identity.current(self.session)['scope_key']
+            self.assertEqual(list_turns(scope)[-2]['text'], '妈妈（插话）：先写完作业再玩')
+
+    def test_family_interjection_off_topic_ignored(self):
+        """家人插话+话题无关：不回应、不进对话、不调模型。"""
+        pid = self._bind_person('爸爸-' + self._testMethodName)
+        fake = FakeSession([endpoint_event()])
+        run_mock = AsyncMock(return_value={'reply': '不该出现。', 'drafts': []})
+        mom = {'person_id': pid + 100, 'name': '妈妈', 'score': 0.9}
+        with self.client.websocket_connect('/ws/voice?session_id=' + self.session) as ws:
+            for p in self._interjection_patches(fake, run_mock, mom, verdict='不相关', stt='晚上吃什么'):
+                p.start()
+                self.addCleanup(p.stop)
+            ws.receive_json()  # ready
+            ws.send_bytes(b'\x00\x00' * 1600)
+            ws.receive_json()  # thinking
+            ignored = ws.receive_json()
+            self.assertEqual(ignored['type'], 'ignored')
+            self.assertEqual(ignored['reason'], 'off_topic')
+            self.assertEqual(ignored['speaker'], '妈妈')
+            ws.receive_json()  # back_to_listening
+            run_mock.assert_not_called()
+            scope = identity.current(self.session)['scope_key']
+            self.assertEqual(list_turns(scope), [])
+
+    def test_stranger_ignored_before_stt(self):
+        """非家人：云端识别之前就过滤（隐私边界：陌生人音频不上云）。"""
+        self._bind_person('爸爸-' + self._testMethodName)
+        fake = FakeSession([endpoint_event()])
+        run_mock = AsyncMock()
+        with self.client.websocket_connect('/ws/voice?session_id=' + self.session) as ws:
+            for p in self._interjection_patches(fake, run_mock, None):
+                p.start()
+                self.addCleanup(p.stop)
+            with patch.object(bailian, 'stt_transcribe', side_effect=AssertionError('陌生人音频不应送云端识别')):
+                ws.receive_json()  # ready
+                ws.send_bytes(b'\x00\x00' * 1600)
+                ws.receive_json()  # thinking
+                ignored = ws.receive_json()
+                self.assertEqual(ignored['type'], 'ignored')
+                self.assertEqual(ignored['reason'], 'not_me')
+                ws.receive_json()
+            run_mock.assert_not_called()
+
+    def test_current_speaker_skips_topic_gate(self):
+        """当前成员本人说话：不触发话题判定（本人随时可以换话题）。"""
+        pid = self._bind_person('爸爸-' + self._testMethodName)
+        fake = FakeSession([endpoint_event()])
+        run_mock = AsyncMock(return_value={'reply': '好的。', 'drafts': []})
+        dad = {'person_id': pid, 'name': '爸爸', 'score': 0.95}
+        with self.client.websocket_connect('/ws/voice?session_id=' + self.session) as ws:
+            for p in self._interjection_patches(fake, run_mock, dad, stt='换个话题聊天气'):
+                p.start()
+                self.addCleanup(p.stop)
+            with patch.object(llm, 'stream_messages', side_effect=AssertionError('本人说话不应触发话题判定')):
+                ws.receive_json()  # ready
+                ws.send_bytes(b'\x00\x00' * 1600)
+                ws.receive_json()  # thinking
+                transcript = ws.receive_json()
+                self.assertEqual(transcript['text'], '换个话题聊天气')
+                ws.receive_json()  # reply
+                ws.receive_json()  # reply_audio
+                ws.receive_json()  # speaking
+                ws.receive_bytes()
+                ws.send_json({'type': 'playback_done', 'played_chunks': 1, 'partial_seconds': 0})
+                ws.receive_json()
+            self.assertEqual(run_mock.call_args.args[1], '换个话题聊天气')
+            self.assertIsNone(run_mock.call_args.kwargs.get('extra_app_state'))
+
+    def test_interjection_cannot_confirm_draft(self):
+        """安全：带插话标注的'确认'不命中整句确认集合，家人不能替当前成员确认提醒。"""
+        self.assertFalse(explicit_confirmation('妈妈（插话）：确认'))
+        self.assertFalse(explicit_confirmation('妈妈（插话）：好的'))
+        self.assertTrue(explicit_confirmation('确认'))
 
     def test_barge_in_during_processing_cancels_model(self):
         """思考期（模型还在跑）喊唤醒词：取消在途生成，不落任何 assistant 转录。"""
@@ -327,6 +447,26 @@ class VoiceWsTests(unittest.TestCase):
             self.assertEqual(turns[-1]['text'], '你好')
             self.assertFalse(any(t['role'] == 'assistant' for t in turns))
             self.assertNotIn(self.session, interrupted_notes)
+
+
+class InterjectionJudgeTests(unittest.IsolatedAsyncioTestCase):
+    """话题判定：'不相关'先于'相关'匹配；异常/超时/未配置一律保守接收（fail-open）。"""
+
+    async def test_verdict_parsing(self):
+        with patch('app.main.list_turns', return_value=[]), patch.object(llm, '_client', object()):
+            with patch.object(llm, 'stream_messages', return_value=iter(['不相关'])):
+                self.assertFalse(await interjection_relevant('s', '晚上吃什么'))
+            with patch.object(llm, 'stream_messages', return_value=iter(['相关'])):
+                self.assertTrue(await interjection_relevant('s', '作业写完了'))
+            with patch.object(llm, 'stream_messages', return_value=iter(['嗯'])):
+                self.assertTrue(await interjection_relevant('s', 'x'))
+
+    async def test_fail_open_on_error_and_unconfigured(self):
+        with patch('app.main.list_turns', return_value=[]), patch.object(llm, '_client', object()):
+            with patch.object(llm, 'stream_messages', side_effect=RuntimeError('模型不可用')):
+                self.assertTrue(await interjection_relevant('s', 'x'))
+        with patch.object(llm, '_client', None):
+            self.assertTrue(await interjection_relevant('s', 'x'))
 
 
 if __name__ == '__main__':

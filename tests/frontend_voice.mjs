@@ -137,7 +137,15 @@ const tick = () => new Promise(r => setImmediate(r));
   env.handleVoiceMsg({ type: 'barge_in' });
   check('打断后 duck 复位', globalThis.voiceDucked === false, 'voiceDucked=' + globalThis.voiceDucked);
 }
-// 8) 长对话参与态：免唤醒提示 + 退出提示
+// 8) ignored：可见提示、不出声（话题无关的家人插话 / 非家人声音）
+{
+  const env = makeEnv();
+  env.handleVoiceMsg({ type: 'ignored', reason: 'off_topic', speaker: '妈妈' });
+  check('off_topic 提示含说话人', env.calls.status.some(t => t.includes('妈妈') && t.includes('不回应')), JSON.stringify(env.calls.status));
+  env.handleVoiceMsg({ type: 'ignored', reason: 'not_me' });
+  check('not_me 提示', env.calls.status.some(t => t.includes('不是已录入家人')), JSON.stringify(env.calls.status));
+}
+// 9) 长对话参与态：免唤醒提示 + 退出提示
 {
   const env = makeEnv();
   env.handleVoiceMsg({ type: 'state', state: 'engaged_listening', engaged: true });
