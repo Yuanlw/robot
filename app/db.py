@@ -87,6 +87,28 @@ def list_events(limit: int = 30) -> list[dict]:
     ]
 
 
+def list_audit_events(types: list[str], since_iso: str, limit: int = 200) -> list[dict]:
+    """交互留痕查询（洞察页）：按类型集合 + 起始时间过滤。"""
+    ph = ",".join("?" * len(types))
+    with connection() as conn:
+        rows = conn.execute(
+            f"SELECT id,event_type,payload,created_at FROM events WHERE event_type IN ({ph}) AND created_at>=? "
+            "ORDER BY id DESC LIMIT ?", (*types, since_iso, limit)).fetchall()
+    return [
+        {"id": row["id"], "type": row["event_type"], "payload": json.loads(row["payload"]), "created_at": row["created_at"]}
+        for row in rows
+    ]
+
+
+def count_audit_events(types: list[str], since_iso: str) -> dict:
+    ph = ",".join("?" * len(types))
+    with connection() as conn:
+        rows = conn.execute(
+            f"SELECT event_type, COUNT(*) AS n FROM events WHERE event_type IN ({ph}) AND created_at>=? "
+            "GROUP BY event_type", (*types, since_iso)).fetchall()
+    return {row["event_type"]: row["n"] for row in rows}
+
+
 def get_conversation_memory(session_id: str) -> dict:
     init_db()
     with connection() as conn:

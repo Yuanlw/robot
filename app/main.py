@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
 from contextlib import asynccontextmanager
@@ -16,7 +16,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Query, WebSo
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
-from .db import init_db, list_events, record_event, get_conversation_memory, save_conversation_memory, delete_conversation_memory, record_turn, list_turns, delete_turns
+from .db import init_db, list_events, record_event, get_conversation_memory, save_conversation_memory, delete_conversation_memory, record_turn, list_turns, delete_turns, list_audit_events, count_audit_events
 from .commands import parse_reminder
 from .face import FaceService
 from .reminders import cancel, create, due_now, list_active, mark_delivered, update
@@ -46,6 +46,16 @@ conversation_histories: dict[str, dict[str, object]] = {}
 conversation_lock = threading.Lock()
 RECENT_CONVERSATION_MESSAGES = 8
 MAX_CONVERSATION_MESSAGES = 20
+
+# 交互留痕类型（洞察页）：这些记录是"数据→调参"循环的审计材料——
+# 显笨时查"哪条规则管了内容"，显不安全时查"哪条边界没守住"。
+AUDIT_TYPES = {
+    "study_offtopic": "学习分心",
+    "interjection_ignored": "插话未回应",
+    "interjection_joined": "家人插话加入",
+    "reply_interrupted": "回答被打断",
+    "barge_rejected": "打断被声纹否决",
+}
 
 # 播放位置截断（"你听到的才算数"）：语音回答被打断时，记下用户实际听到/没听到的部分，
 # 下一轮（无论语音还是文字）注入 app_state，让模型记忆与用户听觉对齐。
@@ -139,15 +149,17 @@ def study_mode_state(person_id: int) -> dict | None:
     elapsed = study.compute_elapsed(sess)
     if elapsed["current_phase"] != "study":
         return None
-    return {"session_id": sess["id"], "study_minutes": elapsed["study_seconds"] // 60,
+    return {"session_id": sess["id"], "person_id": person_id,
+            "study_minutes": elapsed["study_seconds"] // 60,
             "offtopic_count": study.offtopic_count(sess["id"])}
 
 
-async def _log_study_offtopic(session_id: int, scope_key: str, text: str) -> None:
-    """后台分心记录（报告/小目标升级的数据资产）：只记录，不拦内容。"""
+async def _log_study_offtopic(session_id: int, person_id: int, scope_key: str, text: str) -> None:
+    """后台分心记录（报告/小目标升级/洞察页的数据资产）：只记录，不拦内容。"""
     try:
         if not await study_related(scope_key, text):
             study.record_offtopic(session_id, text)
+            record_event("study_offtopic", {"person_id": person_id, "session_id": session_id, "text": text[:60]})
     except Exception:
         pass
 
@@ -363,6 +375,47 @@ def events(session_id: str | None = None):
             except ValueError:
                 pass
     return result
+
+
+@app.get("/api/insights")
+def insights(days: int = Query(default=7, ge=1, le=90), limit: int = Query(default=50, ge=1, le=200)):
+    """交互留痕 + 统计 + 调参建议（洞察页）：数据→调参循环的审计材料，仅本机。
+
+    建议是启发式信号，供人审查后手动调参，不自动改任何阈值。
+    """
+    since = (datetime.now().astimezone() - timedelta(days=days)).isoformat()
+    types = list(AUDIT_TYPES)
+    counts = count_audit_events(types, since)
+    rows = list_audit_events(types, since, limit)
+    people = {p["id"]: p["name"] for p in identity.people()}
+    log = []
+    for r in rows:
+        p = r["payload"]
+        who = p.get("speaker") or people.get(p.get("person_id"), "")
+        if r["type"] == "reply_interrupted":
+            text = f"只听到「{p.get('heard', '')}」，还有 {p.get('not_heard_chars', 0)} 字没播出（来源：{p.get('trigger', 'stop')}）"
+        else:
+            text = p.get("text", "")
+        log.append({"id": r["id"], "type": r["type"], "label": AUDIT_TYPES[r["type"]],
+                    "at": r["created_at"], "who": who, "text": text})
+    # 按人分心统计（全周期，不受 log 条数限制）
+    per: dict[str, int] = {}
+    for r in list_audit_events(["study_offtopic"], since, 1000):
+        name = people.get(r["payload"].get("person_id"), "未知成员")
+        per[name] = per.get(name, 0) + 1
+    by_person = [{"name": k, "count": v} for k, v in sorted(per.items(), key=lambda kv: -kv[1])]
+    suggestions = []
+    if counts.get("barge_rejected", 0) >= 3:
+        suggestions.append(f"近{days}天自然打断被声纹否决 {counts['barge_rejected']} 次。若有家人本人被误拒：重录声纹（说满3秒），或把 speaker.VERIFY_THRESHOLD（当前 {speaker.VERIFY_THRESHOLD}）略降。")
+    if counts.get("study_offtopic", 0) >= 10:
+        suggestions.append(f"学习分心 {counts['study_offtopic']} 次：回顾学习原则措辞（STUDY_MODE_PRINCIPLE 是否够坚定），或检查学习段是否过长（study_focus_minutes 当前 {settings.study_focus_minutes} 分钟）。")
+    if counts.get("interjection_ignored", 0) >= 5:
+        suggestions.append(f"插话被判不相关 {counts['interjection_ignored']} 次：回顾插话话题判定提示词，避免无视家人正常说话；若家人确实在聊别的事，属正常生活，不必收紧。")
+    if not suggestions:
+        suggestions.append("暂无需要调参的信号。继续日常使用，显笨时翻下面的留痕找原因。")
+    return {"days": days,
+            "summary": [{"type": t, "label": AUDIT_TYPES[t], "count": counts.get(t, 0)} for t in types],
+            "by_person": by_person, "log": log, "suggestions": suggestions}
 
 
 @app.post("/api/reminders")
@@ -1136,6 +1189,7 @@ async def ws_voice(websocket: WebSocket):
     send_lock = asyncio.Lock()
     proc_task: asyncio.Task | None = None
     turn_state: dict | None = None  # 本轮句子/音频时长/归属，供"听到才算数"结算
+    barge_trigger = "stop"          # 本轮打断来源（wake/natural/stop），留痕用
 
     async def send(payload):
         async with send_lock:
@@ -1152,7 +1206,7 @@ async def ws_voice(websocket: WebSocket):
     def finalize_turn(progress):
         """按播放进度结算本轮：转录只记用户实际听到的部分；被打断则给下一轮
         留下"没听到什么"的事实（播放位置截断，防模型以为全文都说过）。"""
-        nonlocal turn_state
+        nonlocal turn_state, barge_trigger
         if turn_state is None:
             return
         heard = heard_text(turn_state, progress.get("played_chunks"), progress.get("partial_seconds"))
@@ -1162,7 +1216,10 @@ async def ws_voice(websocket: WebSocket):
         if heard != full:
             rest = full[len(heard):] if full.startswith(heard) else full
             interrupted_notes[session_id] = {"heard": heard, "not_heard": rest}
+            record_event("reply_interrupted", {"heard": heard[:60], "not_heard_chars": len(rest),
+                                               "total_chars": len(full), "trigger": barge_trigger})
         turn_state = None
+        barge_trigger = "stop"
 
     async def process(pcm):
         nonlocal turn_state
@@ -1198,6 +1255,7 @@ async def ws_voice(websocket: WebSocket):
                     return
                 # 标注说话人：转录/模型上下文都写明是谁插话；带标注的文本不会命中
                 # explicit_confirmation 整句集合——家人插话不能替当前成员确认提醒。
+                record_event("interjection_joined", {"speaker": speaker_info["name"], "text": text[:60]})
                 text = f"{speaker_info['name']}（插话）：{text}"
                 interjection_speaker = speaker_info["name"]
                 closing = False  # 第三方说"再见"不结束当前成员的对话
@@ -1214,7 +1272,7 @@ async def ws_voice(websocket: WebSocket):
                 extra["study_mode"] = {"已学习分钟": study_state["study_minutes"],
                                        "本次会话分心次数": study_state["offtopic_count"]}
                 extra["app_instruction"] = STUDY_MODE_PRINCIPLE
-                _spawn(_log_study_offtopic(study_state["session_id"], scope_key, text))
+                _spawn(_log_study_offtopic(study_state["session_id"], study_state["person_id"], scope_key, text))
             result = await agent.run(session_id, text, expected_revision=ident["revision"],
                                      extra_app_state=extra or None)
             reply = result.get("reply", "")
@@ -1280,11 +1338,13 @@ async def ws_voice(websocket: WebSocket):
                         if event.get("natural") and voiceprint.available():
                             who = await asyncio.to_thread(voiceprint.identify, event["pcm"])
                             if who is None and voiceprint.enrolled(identity.current(session_id)["scope_key"]):
+                                record_event("barge_rejected", {"reason": "not_family"})
                                 vs.reject_barge()
                                 await send({"type": "unduck"})
                                 continue
                         # 取消在途任务（模型生成、合成线程的结果不再发送），
                         # 通知前端立即停播并上报播放进度
+                        barge_trigger = "natural" if event.get("natural") else "wake"
                         if proc_task and not proc_task.done():
                             proc_task.cancel()
                         await send({"type": "barge_in"})

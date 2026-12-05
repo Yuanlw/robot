@@ -25,7 +25,7 @@ from app.main import (app, agent, voice, llm, heard_text, interrupted_notes, int
                       STUDY_MODE_PRINCIPLE, study_related)
 from app import agent_store, bailian, identity, realtime, speaker, study
 from app.config import settings
-from app.db import init_db, list_turns
+from app.db import init_db, list_turns, list_events
 from app.harness import explicit_confirmation
 from app.voice import split_sentences
 
@@ -185,6 +185,9 @@ class VoiceWsTests(unittest.TestCase):
             self.assertEqual(turns[-1]['text'], '这是第一句话。这是第')
             note = interrupted_notes.get(self.session)
             self.assertEqual(note, {'heard': '这是第一句话。这是第', 'not_heard': '二句话。'})
+            interrupted = [e for e in list_events() if e['type'] == 'reply_interrupted']
+            self.assertEqual(interrupted[0]['payload']['trigger'], 'stop')
+            self.assertEqual(interrupted[0]['payload']['not_heard_chars'], len('二句话。'))
             # 下一轮：打断事实必须进模型上下文，且只用一次
             ws.send_bytes(b'\x00\x00' * 1600)
             self.assertEqual(ws.receive_json()['type'], 'state')
@@ -267,6 +270,7 @@ class VoiceWsTests(unittest.TestCase):
             self.assertEqual(ws.receive_json()['type'], 'state')
             self.assertEqual(list_turns(self.scope)[-1]['text'], '这是第一句话。这是第二句话。')
             self.assertNotIn(self.session, interrupted_notes)
+            self.assertTrue(any(e['type'] == 'barge_rejected' for e in list_events()))
 
     def test_natural_barge_accepted_by_voiceprint(self):
         """声纹放行：barge_in 停播，按实际进度截断转录。"""
@@ -287,6 +291,8 @@ class VoiceWsTests(unittest.TestCase):
             self.assertEqual(list_turns(self.scope)[-1]['text'], '这是第一句话。')
             self.assertEqual(interrupted_notes.get(self.session),
                              {'heard': '这是第一句话。', 'not_heard': '这是第二句话。'})
+            interrupted = [e for e in list_events() if e['type'] == 'reply_interrupted']
+            self.assertEqual(interrupted[0]['payload']['trigger'], 'natural')
 
     def test_natural_barge_without_voiceprint_enrolled(self):
         """未录入声纹：闸门跳过，自然打断直接生效（优雅降级）。"""
@@ -352,6 +358,8 @@ class VoiceWsTests(unittest.TestCase):
             self.assertEqual(run_mock.call_args.kwargs.get('extra_app_state'), {'interjection_speaker': '妈妈'})
             scope = identity.current(self.session)['scope_key']
             self.assertEqual(list_turns(scope)[-2]['text'], '妈妈（插话）：先写完作业再玩')
+            joined = [e for e in list_events() if e['type'] == 'interjection_joined']
+            self.assertEqual(joined[0]['payload']['speaker'], '妈妈')
 
     def test_family_interjection_off_topic_ignored(self):
         """家人插话+话题无关：不回应、不进对话、不调模型。"""
@@ -374,6 +382,7 @@ class VoiceWsTests(unittest.TestCase):
             run_mock.assert_not_called()
             scope = identity.current(self.session)['scope_key']
             self.assertEqual(list_turns(scope), [])
+            self.assertTrue(any(e['type'] == 'interjection_ignored' for e in list_events()))
 
     def test_stranger_ignored_before_stt(self):
         """非家人：云端识别之前就过滤（隐私边界：陌生人音频不上云）。"""
@@ -474,6 +483,8 @@ class VoiceWsTests(unittest.TestCase):
                     break
                 time.sleep(0.05)
             self.assertEqual(study.offtopic_count(sess['id']), 1)
+            mirror = [e for e in list_events() if e['type'] == 'study_offtopic']
+            self.assertEqual(mirror[0]['payload']['person_id'], pid)
 
     def test_study_mode_offtopic_count_in_context(self):
         """分心次数作为状态事实进上下文：模型据此自己升级'小目标'（原则里有），
