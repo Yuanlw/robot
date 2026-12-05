@@ -5,7 +5,9 @@
 - capturing：听到唤醒词后收录这句（含唤醒前 ~1s 预缓冲），VAD 检测说完（静音）→ endpoint；
 - speaking：播放回答期间仍听唤醒词——用户喊"阿伴阿伴"即 barge_in 打断，转 capturing；
   回声由浏览器 AEC 消除（机器人回答 rarely 含唤醒词，自唤醒风险低）；
-- processing：识别/思考中忽略麦克风，由 WebSocket 处理层置位。
+- processing：识别/思考/合成中仍听唤醒词——最长的等待段（STT+模型+TTS 可达
+  十几秒）也必须能被"阿伴阿伴"打断（barge_in），处理层负责取消在途任务；
+  非唤醒音频照常忽略，不做 VAD 收录。
 
 隐私红线：音频只在内存流过本地 sherpa-onnx 模型，不录、不存、不上传；
 唤醒后的语音按现有 /api/stt 隐私边界送百炼识别。
@@ -195,6 +197,7 @@ class VoiceSession:
         samples = np.asarray(samples, dtype=np.float32)
         events: list[dict] = []
         if self.state == "processing":
+            self._feed_kws(samples, events, "barge_in")
             return events
         if self.state == "idle":
             self._feed_kws(samples, events, "wake")

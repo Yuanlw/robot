@@ -65,10 +65,26 @@ class RealtimeEngineTests(unittest.TestCase):
         self.assertGreater(len(ep["pcm"]) / 16000, 0.6)
         self.assertEqual(sess.state, "processing")
 
-    def test_processing_ignores_mic(self):
+    def test_processing_ignores_non_wake_audio(self):
+        # 思考/合成期间非唤醒音频（噪声/静音）不产生事件，也不做 VAD 收录
         sess = realtime.VoiceSession(_test_spotter(), _test_vad(), wake_label="文森特卡索")
         sess.set_state("processing")
-        self.assertEqual(sess.accept(np.ones(1600, dtype=np.float32)), [])
+        self.assertEqual(sess.accept(np.zeros(1600, dtype=np.float32)), [])
+        self.assertEqual(sess.state, "processing")
+
+    def test_barge_in_during_processing(self):
+        # 思考/合成期间（最长的等待段）喊唤醒词也能打断 → barge_in，转 capturing
+        sess = realtime.VoiceSession(_test_spotter(), _test_vad(), wake_label="文森特卡索")
+        sess.set_state("processing")
+        s = _readwav(KWS / "test_wavs" / "3.wav")
+        s = np.concatenate([s, np.zeros(int(1.5 * 16000), dtype=np.float32)])
+        events = self._feed(sess, s)
+        types = [e["type"] for e in events]
+        self.assertIn("barge_in", types)
+        self.assertNotIn("wake", types)
+        # 打断后转 capturing 收录这句，静音到点又 endpoint → processing
+        self.assertIn("endpoint", types)
+        self.assertEqual(sess.state, "processing")
 
     def test_barge_in_during_speaking(self):
         # 全双工：说话期间喊唤醒词 → barge_in 打断，转 capturing
